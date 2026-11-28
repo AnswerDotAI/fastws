@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.0.43
+
+### New Features
+
+- Add ws-status --summary/--dirs/--stat, cargo develop --local, tomlkit config sync, shell rustc-wrapper, and remove cargo-wait/`run_tests` ([#72](https://github.com/AnswerDotAI/fastws/issues/72))
+
+
 ## 0.0.42
 
 ### New Features
