@@ -1,4 +1,4 @@
-import json, os, subprocess, pytest
+import os, subprocess, pytest
 from fastgit import Git
 import fastws.core as core
 
@@ -35,42 +35,34 @@ async def test_sync_reports_workspace_pull_failure(tmp_path, capsys):
     assert 'cannot pull with rebase' in capsys.readouterr().err
 
 
-def test_repos_file_roundtrip(tmp_path):
-    repos_path = tmp_path/'repos.txt'
-    repos_path.write_text('# header\nAnswerDotAI/fastws[dev]\njph00/private[docs] ~/private\nfastai/fastai sub/dir\n')
-
-    assert core._load_repo_entries(repos_path, tmp_path) == [
-        ('AnswerDotAI/fastws', tmp_path/'fastws', {'dev'}),
+def test_repos_file_roundtrip():
+    root = core.Path('/ws')
+    base = '# header\nAnswerDotAI/fastws[dev]\njph00/private[docs] ~/private\nfastai/fastai sub/dir\n'
+    base_lines = core.parse_repo_lines(base)
+    assert core.parse_repo_entries([('repos.txt', base_lines)], root) == [
+        ('AnswerDotAI/fastws', root/'fastws', {'dev'}),
         ('jph00/private', core.Path('~/private').expanduser(), {'docs'}),
-        ('fastai/fastai', tmp_path/'sub'/'dir', set())]
+        ('fastai/fastai', root/'sub'/'dir', set())]
 
-    # discovery and ws-add write only extras, never change the shared baseline
-    original = repos_path.read_text()
-    local = tmp_path/'repos-local.txt'
-    added = core._update_repos_file(repos_path, ['answerdotai/fastws', 'jph00/private', 'fastai/new[dev]'])
+    added = core.filter_new_repos([core._parse_repo_line(l)[0] for l in base_lines], ['answerdotai/fastws', 'jph00/private', 'fastai/new[dev]'])
     assert added == ['fastai/new[dev]']
-    assert local.read_text() == 'fastai/new[dev]\n'
-    assert repos_path.read_text() == original
-    assert core._load_repo_entries(repos_path, tmp_path)[-1] == ('fastai/new', tmp_path/'new', {'dev'})
+    assert core.parse_repo_entries([('repos.txt', base_lines), ('repos-local.txt', added)], root)[-1] == ('fastai/new', root/'new', {'dev'})
 
-    # remove matches case-insensitively, preserves other lines (including comments), and reports absence
-    assert core._remove_from_repos_file(local, 'FASTAI/new') is True
-    assert core._remove_from_repos_file(repos_path, 'AnswerDotAI/gone') is False
-    assert repos_path.read_text() == original
+    assert core.remove_repo_line('fastai/new[dev]\n', 'FASTAI/new') == ('', True)
+    assert core.remove_repo_line(base, 'AnswerDotAI/gone') == (base, False)
 
 
-def test_repo_lists_deduplicate_and_reject_conflicting_locations(tmp_path):
-    base, local = tmp_path/'repos.txt', tmp_path/'repos-local.txt'
-    base.write_text('org/core[dev]\norg/extra[docs] ../external\n')
-    local.write_text('ORG/core[TEST, dev]\norg/extra[dev]\n')
-    assert core._load_repo_entries(base, tmp_path) == [
-        ('org/core', tmp_path/'core', {'dev', 'test'}), ('org/extra', tmp_path/'../external', {'docs', 'dev'})]
-    local.write_text('org/core ../elsewhere\n')
-    with pytest.raises(SystemExit, match='location'): core._load_repo_entries(base, tmp_path)
-    local.write_text('different/core\n')
-    with pytest.raises(SystemExit, match='location'): core._load_repo_entries(base, tmp_path)
-    base.unlink()
-    assert core._load_repo_entries(base, tmp_path) == [('different/core', tmp_path/'core', set())]
+def test_repo_lists_deduplicate_and_reject_conflicting_locations():
+    root = core.Path('/ws')
+    base = core.parse_repo_lines('org/core[dev]\norg/extra[docs] ../external\n')
+    local = core.parse_repo_lines('ORG/core[TEST, dev]\norg/extra[dev]\n')
+    assert core.parse_repo_entries([('repos.txt', base), ('repos-local.txt', local)], root) == [
+        ('org/core', root/'core', {'dev', 'test'}), ('org/extra', root/'../external', {'docs', 'dev'})]
+    with pytest.raises(SystemExit, match='location'):
+        core.parse_repo_entries([('repos.txt', base), ('repos-local.txt', ['org/core ../elsewhere'])], root)
+    with pytest.raises(SystemExit, match='location'):
+        core.parse_repo_entries([('repos.txt', base), ('repos-local.txt', ['different/core'])], root)
+    assert core.parse_repo_entries([('repos-local.txt', ['different/core'])], root) == [('different/core', root/'core', set())]
 
 
 @pytest.mark.parametrize('entry', ['org/repo[dev', 'org/repo[dev]]', 'org/repo[]'])
@@ -78,17 +70,16 @@ def test_invalid_repo_extras(entry):
     with pytest.raises(SystemExit, match='Invalid repo entry'): core._parse_repo_line(entry)
 
 
-def test_sync_extras_preserves_constraints_markers_and_unrelated_settings(tmp_path):
-    pyproject = tmp_path/'pyproject.toml'
-    pyproject.write_text('''[project]
+def test_sync_extras_preserves_constraints_markers_and_unrelated_settings():
+    text = '''[project]
 name = "ws"
 dependencies = ['My_Pkg[old]>=1; python_version >= "3.10"', "other[keep]"]
 [tool.uv.sources]
 My_Pkg = { path = "../somewhere", editable = true }
-''')
+'''
     for extras in ({'dev', 'test'}, set()):
-        core._sync_ws_pyproject(pyproject, tmp_path/'pyproject.tmpl', ['my-pkg'], extras={'my-pkg': extras})
-        data = core.tomllib.loads(pyproject.read_text())
+        text, _ = core.sync_ws_pyproject_toml(text, ['my-pkg'], extras={'my-pkg': extras})
+        data = core.tomllib.loads(text)
         dep, other = data['project']['dependencies']
         req = core.Requirement(dep)
         assert req.extras == extras and str(req.specifier) == '>=1' and str(req.marker) == 'python_version >= "3.10"'
@@ -126,31 +117,23 @@ def test_rustc_wrapper_preserves_custom_and_migrates_legacy(tmp_path):
     assert script.exists()
 
 
-def test_remove_from_pyproject(tmp_path):
-    pyproject = tmp_path/'pyproject.toml'
-    pyproject.write_text('[project]\nname = "uvws"\ndependencies = [\n    "alpha",\n    "mytool",\n]\n\n[tool.uv.workspace]\nmembers = ["alpha", "keep"]\n\n[tool.uv.sources]\nalpha = { workspace = true }\nmytool = { path = "../private/mytool", editable = true }\n')
-
-    assert core._remove_from_pyproject(pyproject, ['Alpha'], ['alpha']) == ['alpha']  # case-insensitive
-    content = pyproject.read_text()
+def test_remove_from_pyproject():
+    text = '[project]\nname = "uvws"\ndependencies = [\n    "alpha",\n    "mytool",\n]\n\n[tool.uv.workspace]\nmembers = ["alpha", "keep"]\n\n[tool.uv.sources]\nalpha = { workspace = true }\nmytool = { path = "../private/mytool", editable = true }\n'
+    content, removed = core.remove_from_pyproject_toml(text, ['Alpha'], ['alpha'])
+    assert removed == ['alpha']  # case-insensitive
     assert 'alpha' not in content
     assert '"keep"' in content
     assert 'mytool = { path = "../private/mytool", editable = true }' in content  # path sources survive
 
 
-def test_sync_ws_members(tmp_path):
-    pyproject = tmp_path/'pyproject.toml'
-    pyproject.write_text('[project]\nname = "ws"\n\n[tool.uv.workspace]\nmembers = ["./*", "nested/pkg"]\nexclude = ["_priv", "rustonly"]\n\n[tool.fastws]\nexclude = ["skipme"]\n')
-    for name, body in [('good', '[project]\nname = "good"\n'), ('skipme', '[project]\nname = "skipme"\n'),
-        ('tmpl', '[project]\nname = "{repo}"\n'), ('_priv', '[project]\nname = "priv"\n')]:
-        (tmp_path/name).mkdir()
-        (tmp_path/name/'pyproject.toml').write_text(body)
-    (tmp_path/'rustonly').mkdir()
-    (tmp_path/'rustonly'/'Cargo.toml').write_text('[package]\nname = "r"\n')
-    added, removed = core._sync_ws_members(pyproject, tmp_path)
-    ws = core.tomllib.loads(pyproject.read_text())['tool']['uv']['workspace']
+def test_sync_ws_members():
+    text = '[project]\nname = "ws"\n\n[tool.uv.workspace]\nmembers = ["./*", "nested/pkg"]\nexclude = ["_priv", "rustonly"]\n\n[tool.fastws]\nexclude = ["skipme"]\n'
+    assert core._is_placeholder('{repo}') and not core._is_placeholder('good')
+    updated, added, removed = core.sync_ws_members_toml(text, ['good', 'skipme', '_priv'])
+    ws = core.tomllib.loads(updated)['tool']['uv']['workspace']
     assert ws == {'members': ['nested/pkg', 'good']}
     assert added == ['good'] and removed == ['./*']
-    assert core._sync_ws_members(pyproject, tmp_path) == ([], [])
+    assert core.sync_ws_members_toml(updated, ['good', 'skipme', '_priv']) == (updated, [], [])
 
 
 def test_ws_remove_refuses_unsafe_repos(tmp_path):
@@ -176,110 +159,66 @@ def test_ws_remove_refuses_unsafe_repos(tmp_path):
     assert (tmp_path/'repos.txt').read_text() == 'AnswerDotAI/keep\n'
 
 
-def test_sync_cargo_patches_generates_and_preserves(tmp_path):
-    (tmp_path/'.cargo').mkdir()
-    config = tmp_path/'.cargo'/'config.toml'
-    config.write_text(f'''[term]
-quiet = true
+def test_sync_cargo_patches_generates_and_preserves():
+    root = core.Path('/ws')
+    crate1_d, helper_d, family_d = root/'crate1', root/'helper', root/'family'
+    crate1 = core.tomllib.loads('[package]\nname = "crate1"\nversion = "0.1.0"\n[dependencies]\nfamily = { git = "https://example.com/family" }\n[dev-dependencies]\nfamily-sub = { version = "0.1" }\n')
+    helper = core.tomllib.loads('[package]\nname = "helper"\nversion = "0.1.0"\n')
+    family = core.tomllib.loads('[package]\nname = "family"\nversion = "0.1.0"\npublish = false\n[workspace]\nmembers = ["sub"]\n[workspace.dependencies]\nhelper = "0.1"\ncrate1 = { path = "../crate1", version = "0.1" }\n')
+    family_sub = core.tomllib.loads('[package]\nname = "family-sub"\nversion = "0.1.0"\n')
+    crates = {'crate1': crate1_d, 'helper': helper_d, 'family': family_d, 'family-sub': family_d/'sub'}
+    desired = core.cargo_desired_patches([crate1, helper, family, family_sub], crates, root_manifests=[crate1, helper, family])
 
-[patch.crates-io]
-foreign = {{ path = "/elsewhere/foreign" }}
-gone = {{ path = "{tmp_path}/gone" }}
-''')
-    config.write_text(config.read_text() + '\n[unstable]\nchecksum-freshness = true\n')
-    crate1, helper = tmp_path/'crate1', tmp_path/'helper'
-    crate1.mkdir()
-    helper.mkdir()
-    (crate1/'Cargo.toml').write_text('''[package]
-name = "crate1"
-version = "0.1.0"
-
-[dependencies]
-family = { git = "https://example.com/family" }
-
-[dev-dependencies]
-family-sub = { version = "0.1" }
-''')
-    (helper/'Cargo.toml').write_text('[package]\nname = "helper"\nversion = "0.1.0"\n')
-    family = tmp_path/'family'
-    (family/'sub').mkdir(parents=True)
-    (family/'Cargo.toml').write_text('''[package]
-name = "family"
-version = "0.1.0"
-publish = false
-
-[workspace]
-members = ["sub"]
-
-[workspace.dependencies]
-helper = "0.1"
-crate1 = { path = "../crate1", version = "0.1" }
-''')
-    (family/'sub'/'Cargo.toml').write_text('[package]\nname = "family-sub"\nversion = "0.1.0"\n')
-
-    added, removed = core._sync_cargo_patches(tmp_path, root_dir=True)
-    data = core.tomllib.loads(config.read_text())
+    before = f'[term]\nquiet = true\n\n[patch.crates-io]\nforeign = {{ path = "/elsewhere/foreign" }}\ngone = {{ path = "{root}/gone" }}\n\n[unstable]\nchecksum-freshness = true\n'
+    rendered, added, removed = core.sync_cargo_patches_toml(before, desired, root, root/'.cargo', root_dir=True)
+    data = core.tomllib.loads(rendered)
     cio = data['patch']['crates-io']
     assert set(cio) == {'foreign', 'family-sub', 'helper'}  # only crates that a local manifest requires from crates.io; `crate1` is required by path
     assert cio['foreign']['path'] == '/elsewhere/foreign'  # entries pointing outside the root are kept as-is
-    assert cio['family-sub']['path'] == str(family/'sub')  # required as a dev-dependency
-    assert cio['helper']['path'] == str(helper)  # required in `[workspace.dependencies]`
-    assert data['patch']['https://example.com/family']['family']['path'] == str(family)  # git deps on local crates get their URL table, published or not
+    assert cio['family-sub']['path'] == str(family_d/'sub')  # required as a dev-dependency
+    assert cio['helper']['path'] == str(helper_d)  # required in `[workspace.dependencies]`
+    assert data['patch']['https://example.com/family']['family']['path'] == str(family_d)  # git deps on local crates get their URL table, published or not
     assert data['term']['quiet'] is True  # other sections untouched
     assert set(added) == {'family', 'family-sub', 'helper'} and removed == ['gone']
-    assert data['unstable'] == {'root-dir': str(tmp_path), 'checksum-freshness': True}
-    before = config.read_text()
-    assert core._sync_cargo_patches(tmp_path) == ([], []) and config.read_text() == before
+    assert data['unstable'] == {'root-dir': str(root), 'checksum-freshness': True}
+    assert core.sync_cargo_patches_toml(rendered, desired, root, root/'.cargo') == (rendered, [], [])
 
 
-def test_sync_ws_pnpm_workspace_and_package_json(tmp_path):
-    ws, ws_shared = tmp_path/'pnpm-workspace.yaml', tmp_path/'pnpm-workspace.shared.yaml'
-    ws.write_text('packages:\n  - ../outside\n  - gone\n  - tools/*\nallowBuilds:\n  other: false\n')
-    ws_shared.write_text('allowBuilds:\n  esbuild: true\n')
-    assert core._sync_ws_pnpm_workspace(tmp_path, [tmp_path/'app']) == (['app'], ['gone'])
-    data = core._yaml_load(ws)
+def test_sync_ws_pnpm_workspace_and_package_json():
+    root = core.Path('/ws')
+    ws = core.yaml.safe_load('packages:\n  - ../outside\n  - gone\n  - tools/*\nallowBuilds:\n  other: false\n')
+    ws_shared = core.yaml.safe_load('allowBuilds:\n  esbuild: true\n')
+    data, added, removed = core.merge_pnpm_workspace(ws, ['app'], root, ws_shared)
+    assert (added, removed) == (['app'], ['gone'])
     assert data['packages'] == ['../outside', 'tools/*', 'app']
     assert data['allowBuilds'] == {'other': False, 'esbuild': True}
     assert 'overrides' not in data
 
-    ws.write_text(ws.read_text() + 'overrides:\n  keep: 1.0.0\n  vite: npm:@voidzero-dev/vite-plus-core@8.0.0\n  vitest: 4.0.0\n')
+    data['overrides'] = {'keep': '1.0.0', 'vite': 'npm:@voidzero-dev/vite-plus-core@8.0.0', 'vitest': '4.0.0'}
     tc = {'vite-plus': '1.8.0', 'vite-plus-core': '8.4.0', 'vitest': '5.2.0'}
-    core._sync_ws_pnpm_workspace(tmp_path, [tmp_path/'app'], toolchain=tc)
-    assert core._yaml_load(ws)['overrides'] == {'keep': '1.0.0', 'vite@*': 'npm:@voidzero-dev/vite-plus-core@8.4.0', 'vitest@*': '5.2.0'}
+    data, _, _ = core.merge_pnpm_workspace(data, ['app'], root, ws_shared, toolchain=tc)
+    assert data['overrides'] == {'keep': '1.0.0', 'vite@*': 'npm:@voidzero-dev/vite-plus-core@8.4.0', 'vitest@*': '5.2.0'}
 
-    ws_shared.write_text('allowBuilds:\n  esbuild: true\nminimumReleaseAgeExclude:\n  - custom-pkg\noverrides:\n  vite: npm:@voidzero-dev/vite-plus-core@8.3.8000\n  vitest: 5.1.0\n')
-    core._sync_ws_pnpm_workspace(tmp_path, [tmp_path/'app'], toolchain=tc)
-    assert core._yaml_load(ws)['overrides'] == dict(keep='1.0.0', vite='npm:@voidzero-dev/vite-plus-core@8.3.8000', vitest='5.1.0')
-    assert core._yaml_load(ws)['minimumReleaseAgeExclude'] == ['vite-plus', '@voidzero-dev/vite-plus-*', 'vitest', '@vitest/*', 'custom-pkg']
+    ws_shared2 = core.yaml.safe_load('allowBuilds:\n  esbuild: true\nminimumReleaseAgeExclude:\n  - custom-pkg\noverrides:\n  vite: npm:@voidzero-dev/vite-plus-core@8.3.8000\n  vitest: 5.1.0\n')
+    data, _, _ = core.merge_pnpm_workspace(data, ['app'], root, ws_shared2, toolchain=tc)
+    assert data['overrides'] == dict(keep='1.0.0', vite='npm:@voidzero-dev/vite-plus-core@8.3.8000', vitest='5.1.0')
+    assert data['minimumReleaseAgeExclude'] == ['vite-plus', '@voidzero-dev/vite-plus-*', 'vitest', '@vitest/*', 'custom-pkg']
 
-    pkg, pkg_shared = tmp_path/'package.json', tmp_path/'package.json.shared'
-    pkg.write_text(json.dumps(dict(name='local', workspaces=['stale'], devDependencies={'keep': '1'})))
-    pkg_shared.write_text(json.dumps({'packageManager': 'pnpm@10.34.9'}))
-    assert core._sync_ws_package_json(tmp_path, toolchain=tc) is True
-    out = json.loads(pkg.read_text())
+    pkg = dict(name='local', workspaces=['stale'], devDependencies={'keep': '1'})
+    out = core.merge_ws_package_json(pkg, {'packageManager': 'pnpm@10.34.9'}, toolchain=tc)
     assert 'workspaces' not in out and out['private'] is True
     assert out['devDependencies'] == {'keep': '1', 'vite-plus': '1.8.0'}
     assert out['packageManager'] == 'pnpm@10.34.9'
 
-    pkg_shared.write_text(json.dumps({'packageManager': 'pnpm@10.34.9', 'devDependencies': {'vite-plus': '1.7.0'}}))
-    assert core._sync_ws_package_json(tmp_path, toolchain=tc) is True
-    assert json.loads(pkg.read_text())['devDependencies'] == {'keep': '1', 'vite-plus': '1.7.0'}
+    out = core.merge_ws_package_json(out, {'packageManager': 'pnpm@10.34.9', 'devDependencies': {'vite-plus': '1.7.0'}}, toolchain=tc)
+    assert out['devDependencies'] == {'keep': '1', 'vite-plus': '1.7.0'}
 
 
-def test_sync_build_backend(tmp_path):
-    ws = tmp_path/'pyproject.toml'
-    ws.write_text('[project]\nname = "ws"\n\n[tool.uv.config-settings-package]\na = { "maturin.build-args" = ["--features", "x"] }\nb = { metadata-only = "1", custom = "yes" }\ngone = { metadata-only = "1" }\n')
-    a, b = tmp_path/'a', tmp_path/'b'
-    a.mkdir()
-    b.mkdir()
-    (a/'pyproject.toml').write_text('[build-system]\nbuild-backend = "fastws.build_backend"\n[project]\nname = "a"\n')
-    (b/'pyproject.toml').write_text('[build-system]\nbuild-backend = "maturin"\n[project]\nname = "b"\n')
-    core._sync_build_backend(ws, [('a', a), ('b', b)])
-    uv = core.tomllib.loads(ws.read_text())['tool']['uv']
+def test_sync_build_backend():
+    ws = '[project]\nname = "ws"\n\n[tool.uv.config-settings-package]\na = { "maturin.build-args" = ["--features", "x"] }\nb = { metadata-only = "1", custom = "yes" }\ngone = { metadata-only = "1" }\n'
+    uv = core.tomllib.loads(core.sync_build_backend_toml(ws, ['a']))['tool']['uv']
     assert uv['no-build-isolation-package'] == ['a']
     assert uv['config-settings-package'] == {'a': {'maturin.build-args': ['--features', 'x'], 'metadata-only': '1'}, 'b': {'custom': 'yes'}}
-    (a/'pyproject.toml').write_text('[build-system]\nbuild-backend = "maturin"\n[project]\nname = "a"\n')
-    ws.write_text('[project]\nname = "ws"\n\n[tool.uv]\nno-build-isolation-package = ["a"]\n\n[tool.uv.config-settings-package]\na = { metadata-only = "1" }\n')
-    core._sync_build_backend(ws, [('a', a), ('b', b)])
-    uv = core.tomllib.loads(ws.read_text())['tool']['uv']
+    ws2 = '[project]\nname = "ws"\n\n[tool.uv]\nno-build-isolation-package = ["a"]\n\n[tool.uv.config-settings-package]\na = { metadata-only = "1" }\n'
+    uv = core.tomllib.loads(core.sync_build_backend_toml(ws2, []))['tool']['uv']
     assert uv['no-build-isolation-package'] == [] and 'config-settings-package' not in uv

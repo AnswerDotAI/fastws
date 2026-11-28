@@ -19,10 +19,14 @@ from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 import tomllib, tomlkit, yaml
 
+def parse_repo_lines(text: str) -> list[str]:
+    "Non-empty, non-comment lines from a repos list."
+    return [line.strip() for line in text.splitlines() if line.strip() and not line.startswith("#")]
+
 def _repo_lines(repos_file) -> list[str]:
     p = Path(repos_file)
     if not p.exists(): raise SystemExit(f"File not found: {repos_file}")
-    return [line.strip() for line in p.read_text().splitlines() if line.strip() and not line.startswith("#")]
+    return parse_repo_lines(p.read_text())
 
 def _parse_repo_line(line: str) -> tuple[str, str|None, set[str]]:
     "Split owner/repo[extra,...] and an optional checkout location."
@@ -38,12 +42,11 @@ def _local_repos_path(repos_file) -> Path:
     p = Path(repos_file)
     return p.with_name(f'{p.stem}-local{p.suffix}')
 
-def _load_repo_entries(repos_file, root: Path) -> list[tuple[str, Path, set[str]]]:
-    "Shared and local entries, with extras unioned by repo; conflicting checkout locations are errors."
+def parse_repo_entries(sources: list, root: Path) -> list:
+    "Merge `(label, lines)` repo sources against `root`, unioning extras and rejecting conflicting checkout locations."
     res, locations = {}, {}
-    for p in (Path(repos_file), _local_repos_path(repos_file)):
-        if not p.exists(): continue
-        for line in _repo_lines(p):
+    for label, lines in sources:
+        for line in lines:
             repo, loc, extras = _parse_repo_line(line)
             key = _repo_key(repo)
             if key in res:
@@ -51,12 +54,17 @@ def _load_repo_entries(repos_file, root: Path) -> list[tuple[str, Path, set[str]
                 if loc is None: continue
             d = _resolve_path(root, Path(loc).expanduser()) if loc else root/_repo_dir(repo)
             resolved = d.resolve()
-            if key in res and res[key][1].resolve() != resolved: raise SystemExit(f'Conflicting locations for {repo} in {p}')
+            if key in res and res[key][1].resolve() != resolved: raise SystemExit(f'Conflicting locations for {repo} in {label}')
             if resolved in locations and locations[resolved] != key:
                 raise SystemExit(f'Checkout location {d} is shared by {repo} and {locations[resolved]}')
             res.setdefault(key, (repo, d, extras))
             locations[resolved] = key
     return list(res.values())
+
+def _load_repo_entries(repos_file, root: Path) -> list[tuple[str, Path, set[str]]]:
+    "Shared and local entries, with extras unioned by repo; conflicting checkout locations are errors."
+    sources = [(str(p), _repo_lines(p)) for p in (Path(repos_file), _local_repos_path(repos_file)) if p.exists()]
+    return parse_repo_entries(sources, root)
 
 def _repo_dir(repo: str) -> str: return repo.split("/")[-1]
 
@@ -150,13 +158,19 @@ async def _discover_ws_repos(root: Path) -> list[str]:
     async for i, r in parallel_async_gen(origin, dirs, n_workers=32): res[i] = r
     return [r for r in res if r]
 
-def _update_repos_file(repos_path: Path, repos: list[str]) -> list[str]:
-    seen = {_repo_key(repo) for p in (repos_path, _local_repos_path(repos_path)) for repo in _load_repos(p)}
+def filter_new_repos(existing: list[str], repos: list[str]) -> list[str]:
+    "Return entries from `repos` not already present in `existing` (case-insensitively, deduplicating within `repos`)."
+    seen = {_repo_key(r) for r in existing}
     missing = []
     for repo in repos:
         if (key := _repo_key(_parse_repo_line(repo)[0])) in seen: continue
         seen.add(key)
         missing.append(repo)
+    return missing
+
+def _update_repos_file(repos_path: Path, repos: list[str]) -> list[str]:
+    existing = [repo for p in (repos_path, _local_repos_path(repos_path)) for repo in _load_repos(p)]
+    missing = filter_new_repos(existing, repos)
     if not missing: return []
     repos_path = _local_repos_path(repos_path)
     content = repos_path.read_text() if repos_path.exists() else ""
@@ -164,18 +178,23 @@ def _update_repos_file(repos_path: Path, repos: list[str]) -> list[str]:
     repos_path.write_text(content + "\n".join(missing) + "\n")
     return missing
 
+def remove_repo_line(text: str, repo: str) -> tuple[str, bool]:
+    "Remove lines matching `repo` (case-insensitively) from repos-file `text`, preserving comments; return `(updated_text, removed)`."
+    key = _repo_key(repo)
+    lines = text.splitlines()
+    kept = [l for l in lines if l.startswith("#") or not l.strip() or _repo_key(_parse_repo_line(l.strip())[0]) != key]
+    if len(kept) == len(lines): return text, False
+    return "\n".join(kept) + ("\n" if kept else ""), True
+
 def _remove_from_repos_file(repos_path: Path, repo: str) -> bool:
     if not repos_path.exists(): return False
-    key = _repo_key(repo)
-    lines = repos_path.read_text().splitlines()
-    kept = [l for l in lines if l.startswith("#") or not l.strip() or _repo_key(_parse_repo_line(l.strip())[0]) != key]
-    if len(kept) == len(lines): return False
-    repos_path.write_text("\n".join(kept) + ("\n" if kept else ""))
-    return True
+    updated, removed = remove_repo_line(repos_path.read_text(), repo)
+    if removed: repos_path.write_text(updated)
+    return removed
 
-def _remove_from_pyproject(pyproject_path: Path, names: list[str], dirs: list[str] = None) -> list[str]:
-    if not pyproject_path.exists(): return []
-    doc = tomlkit.parse(pyproject_path.read_text())
+def remove_from_pyproject_toml(text: str, names: list[str], dirs: list[str] = None) -> tuple[str, list[str]]:
+    "Remove `names` (deps/sources) and `dirs` (workspace members) from `pyproject.toml` text; return `(updated_text, removed_names)`."
+    doc = tomlkit.parse(text)
     sources = doc.get("tool", {}).get("uv", {}).get("sources", {})
     deps = list(doc.get("project", {}).get("dependencies", []))
     ws = doc.get("tool", {}).get("uv", {}).get("workspace", {})
@@ -184,11 +203,16 @@ def _remove_from_pyproject(pyproject_path: Path, names: list[str], dirs: list[st
     drop_dirs = set(dirs or ())
     cur_members = list(ws.get("members") or [])
     new_members = [m for m in cur_members if m.removeprefix("./") not in drop_dirs]
-    if not removed and new_members == cur_members: return []
+    if not removed and new_members == cur_members: return text, []
     for k in [k for k in sources if _pkg_key(k) in targets]: del sources[k]
     if removed: _toml_table(doc, "project")["dependencies"] = _toml_array([d for d in deps if _pkg_key(dep_key(d)) not in targets])
     if new_members != cur_members: _toml_table(doc, "tool", "uv", "workspace")["members"] = _toml_array(new_members)
-    write_if_changed(pyproject_path, tomlkit.dumps(doc))
+    return tomlkit.dumps(doc), removed
+
+def _remove_from_pyproject(pyproject_path: Path, names: list[str], dirs: list[str] = None) -> list[str]:
+    if not pyproject_path.exists(): return []
+    updated, removed = remove_from_pyproject_toml(pyproject_path.read_text(), names, dirs=dirs)
+    write_if_changed(pyproject_path, updated)
     return removed
 
 def _pyproject_name(path: Path) -> str|None:
@@ -227,24 +251,29 @@ def _repo_extras(root: Path, entries) -> dict[str, set[str]]:
 
 def _valid_project_dir(d: Path) -> bool: return (d/"pyproject.toml").exists() and bool(_read_pyproject_name(d/"pyproject.toml"))
 
-def _sync_ws_members(pyproject_path: Path, root: Path) -> tuple[list[str], list[str]]:
-    "Regenerate explicit `tool.uv.workspace.members` from valid top-level Python projects, respecting `[tool.fastws].exclude`."
-    if not pyproject_path.exists(): return [], []
-    doc = tomlkit.parse(pyproject_path.read_text())
+def sync_ws_members_toml(text: str, candidates: list[str]) -> tuple[str, list[str], list[str]]:
+    "Regenerate explicit `tool.uv.workspace.members` in `pyproject.toml` text from valid `candidates`, respecting `[tool.fastws].exclude`."
+    doc = tomlkit.parse(text)
     ws = doc.get("tool", {}).get("uv", {}).get("workspace", {})
     cur = list(ws.get("members") or [])
     exclude = [e for e in doc.get("tool", {}).get("fastws", {}).get("exclude", []) if isinstance(e, str)]
     kept = [m for m in cur if (any(c in m for c in "*?[") and m not in ("*", "./*")) or "/" in m.removeprefix("./")]
-    auto = [d.name for d in sorted(root.iterdir()) if d.is_dir() and not d.name.startswith((".", "_"))
-        and not any(_matches_ws(d.name, e) for e in exclude) and _valid_project_dir(d)]
+    auto = [name for name in sorted(candidates) if not name.startswith((".", "_")) and not any(_matches_ws(name, e) for e in exclude)]
     new = kept + [d for d in auto if d not in kept]
     stale_ex = not any(any(c in m for c in "*?[") for m in new) and "exclude" in ws
-    if new == cur and not stale_ex: return [], []
+    if new == cur and not stale_ex: return text, [], []
     ws_tbl = _toml_table(doc, "tool", "uv", "workspace")
     ws_tbl["members"] = _toml_array(new)
     if stale_ex: del ws_tbl["exclude"]
-    write_if_changed(pyproject_path, tomlkit.dumps(doc))
-    return _entry_changes(cur, new)
+    return tomlkit.dumps(doc), *_entry_changes(cur, new)
+
+def _sync_ws_members(pyproject_path: Path, root: Path) -> tuple[list[str], list[str]]:
+    "Regenerate explicit `tool.uv.workspace.members` from valid top-level Python projects, respecting `[tool.fastws].exclude`."
+    if not pyproject_path.exists(): return [], []
+    candidates = [d.name for d in sorted(root.iterdir()) if d.is_dir() and _valid_project_dir(d)]
+    updated, added, removed = sync_ws_members_toml(pyproject_path.read_text(), candidates)
+    write_if_changed(pyproject_path, updated)
+    return added, removed
 
 def _init_ws_pyproject(path: Path, python: str = f"{sys.version_info.major}.{sys.version_info.minor}") -> bool:
     if path.exists(): return False
@@ -261,12 +290,10 @@ members = []
 ''')
     return True
 
-def _sync_ws_pyproject(pyproject_path: Path, template_path: Path, projects: list[str], externals: list[tuple] = None,
-    extras: dict[str, set] = None) -> list[str]:
-    if not pyproject_path.exists():
-        if template_path.exists(): shutil.copyfile(template_path, pyproject_path)
-        else: _init_ws_pyproject(pyproject_path)
-    doc = tomlkit.parse(pyproject_path.read_text())
+def sync_ws_pyproject_toml(text: str, projects: list[str], externals: list[tuple] = None,
+    extras: dict[str, set] = None) -> tuple[str, list[str]]:
+    "Update workspace `pyproject.toml` text with `projects`, `externals`, and `extras`; return `(updated_text, added)`."
+    doc = tomlkit.parse(text)
     sources = doc.get("tool", {}).get("uv", {}).get("sources", {})
     source_keys = {_pkg_key(proj) for proj in sources}
     missing = [proj for proj in projects if _pkg_key(proj) not in source_keys]
@@ -289,15 +316,22 @@ def _sync_ws_pyproject(pyproject_path: Path, template_path: Path, projects: list
         req.extras = extras[key]
         deps[i] = str(req)
     if deps != cur_deps: _toml_table(doc, "project")["dependencies"] = _toml_array(deps)
-    write_if_changed(pyproject_path, tomlkit.dumps(doc))
-    return missing + [n for n,_ in ext_missing]
+    return tomlkit.dumps(doc), missing + [n for n,_ in ext_missing]
 
-def _sync_build_backend(pyproject_path: Path, projects: list[tuple]):
-    "Regenerate uv's build-isolation and metadata-only config settings for projects using the fastws backend."
+def _sync_ws_pyproject(pyproject_path: Path, template_path: Path, projects: list[str], externals: list[tuple] = None,
+    extras: dict[str, set] = None) -> list[str]:
+    if not pyproject_path.exists():
+        if template_path.exists(): shutil.copyfile(template_path, pyproject_path)
+        else: _init_ws_pyproject(pyproject_path)
+    updated, added = sync_ws_pyproject_toml(pyproject_path.read_text(), projects, externals=externals, extras=extras)
+    write_if_changed(pyproject_path, updated)
+    return added
+
+def sync_build_backend_toml(text: str, packages: list[str]) -> str:
+    "Update uv's build-isolation and metadata-only settings in `pyproject.toml` text for `packages` using `fastws.build_backend`."
     from .build_backend import METADATA_ONLY
-    doc = tomlkit.parse(pyproject_path.read_text())
-    packages = sorted({name for name,d in projects
-        if (d/'pyproject.toml').read_toml().get('build-system', {}).get('build-backend') == 'fastws.build_backend'})
+    doc = tomlkit.parse(text)
+    packages = sorted(set(packages))
     uv = doc.get('tool', {}).get('uv', {})
     cur_iso = list(uv.get('no-build-isolation-package', []))
     cur_cfg = {k: dict(v) for k, v in uv.get('config-settings-package', {}).items() if isinstance(v, dict)}
@@ -310,7 +344,7 @@ def _sync_build_backend(pyproject_path: Path, projects: list[tuple]):
             new_cfg[pkg_keys[key]] = merged
         elif merged: new_cfg[pkg] = merged
     for pkg in packages: new_cfg.setdefault(pkg, {METADATA_ONLY: '1'})
-    if packages == cur_iso and new_cfg == cur_cfg: return
+    if packages == cur_iso and new_cfg == cur_cfg: return text
     if packages != cur_iso: _toml_table(doc, 'tool', 'uv')['no-build-isolation-package'] = _toml_array(packages)
     if new_cfg != cur_cfg:
         if new_cfg:
@@ -318,7 +352,13 @@ def _sync_build_backend(pyproject_path: Path, projects: list[tuple]):
             for pkg in sorted(new_cfg): tbl[pkg] = _toml_inline(new_cfg[pkg])
             _toml_table(doc, 'tool', 'uv')['config-settings-package'] = tbl
         elif 'config-settings-package' in doc.get('tool', {}).get('uv', {}): del doc['tool']['uv']['config-settings-package']
-    write_if_changed(pyproject_path, tomlkit.dumps(doc))
+    return tomlkit.dumps(doc)
+
+def _sync_build_backend(pyproject_path: Path, projects: list[tuple]):
+    "Regenerate uv's build-isolation and metadata-only config settings for projects using the fastws backend."
+    packages = [name for name, d in projects
+        if (d/'pyproject.toml').read_toml().get('build-system', {}).get('build-backend') == 'fastws.build_backend']
+    write_if_changed(pyproject_path, sync_build_backend_toml(pyproject_path.read_text(), packages))
 
 def _site_packages(root: Path) -> Path|None:
     envs = []
@@ -904,24 +944,42 @@ def _local_crates(root: Path) -> list[tuple[dict, Path]]:
     "(`[package]` table, dir) for every crate under `root`, nested cargo workspace members included"
     return [p for crate in _crate_dirs(root) for p in _crate_pkgs(crate)]
 
-def _registry_requirements(root: Path) -> set[str]:
-    "Packages that some manifest under `root` requires from crates.io: a version with no `path`, `git`, `registry` or `workspace` key"
+def _registry_requirements_from(manifests) -> set[str]:
+    "Packages that any parsed Cargo manifest requires from crates.io: a version with no `path`, `git`, `registry` or `workspace` key."
     return {spec.get("package", name) if isinstance(spec, dict) else name
-        for crate in _crate_dirs(root) for data, _ in _crate_manifests(crate) for deps in _cargo_dep_tables(data, every=True)
+        for data in manifests for deps in _cargo_dep_tables(data, every=True)
         for name, spec in deps.items() if isinstance(spec, str) or isinstance(spec, dict) and not {"path", "git", "registry", "workspace"} & spec.keys()}
 
-def _git_dep_tables(root: Path, crates: dict[str, Path]) -> dict[str, dict[str, Path]]:
-    "Git URL -> {package: local dir} for members' git deps that name a local crate"
+def _registry_requirements(root: Path) -> set[str]:
+    "Packages that some manifest under `root` requires from crates.io: a version with no `path`, `git`, `registry` or `workspace` key"
+    return _registry_requirements_from(data for crate in _crate_dirs(root) for data, _ in _crate_manifests(crate))
+
+def _git_dep_tables_from(manifests, crates: dict[str, Path]) -> dict[str, dict[str, Path]]:
+    "Git URL -> {package: local dir} for parsed Cargo manifests' git deps that name a local crate."
     res = {}
-    for d in _crate_dirs(root):
-        try: data = (d/"Cargo.toml").read_toml()
-        except tomllib.TOMLDecodeError: continue
+    for data in manifests:
         for deps in _cargo_dep_tables(data):
             for name, spec in deps.items():
                 if not isinstance(spec, dict) or not (url := spec.get("git")): continue
                 pkg = spec.get("package", name)
                 if path := crates.get(pkg): res.setdefault(url, {})[pkg] = path
     return res
+
+def _git_dep_tables(root: Path, crates: dict[str, Path]) -> dict[str, dict[str, Path]]:
+    "Git URL -> {package: local dir} for members' git deps that name a local crate"
+    manifests = []
+    for d in _crate_dirs(root):
+        try: manifests.append((d/"Cargo.toml").read_toml())
+        except tomllib.TOMLDecodeError: continue
+    return _git_dep_tables_from(manifests, crates)
+
+def cargo_desired_patches(all_manifests, crates: dict[str, Path], root_manifests=None) -> dict:
+    "Desired `[patch.*]` tables from parsed manifests and `{crate_name: local_dir}`."
+    required = _registry_requirements_from(all_manifests)
+    desired = {"crates-io": {name: str(d) for name, d in crates.items() if name in required}}
+    for url, entries in _git_dep_tables_from(all_manifests if root_manifests is None else root_manifests, crates).items():
+        desired[url] = {name: str(d) for name, d in entries.items()}
+    return desired
 
 def _entry_changes(current, new):
     "Added and removed keys, in the order supplied."
@@ -933,30 +991,19 @@ def cargo_setup(root, *, root_dir=False):
     _sync_cargo_wrapper(root)
     return _sync_cargo_patches(root, root_dir=root_dir)
 
-def _sync_cargo_patches(root: Path, root_dir=False) -> tuple[list[str], list[str]]:
-    """Regenerate workspace Cargo patches, default to quiet output, and return (added, removed).
-
-    A local crate gets a `[patch.crates-io]` entry only where some local manifest requires it from crates.io
-    (`_registry_requirements`); Cargo uses no other patch. A member's git dep on a local crate gets an entry under
-    that URL. Builds anywhere under `root` then use the checkouts: the cargo analog of editable installs. Only
-    entries whose path is inside `root` are managed; entries pointing elsewhere (and any other config sections) are
-    kept as-is, and a kept entry wins over a generated one of the same name. An enabled `[unstable] root-dir`
-    follows the actual root; `root_dir` enables it."""
+def sync_cargo_patches_toml(text: str, desired: dict, root: Path, config_dir: Path = None,
+    root_dir=False) -> tuple[str, list[str], list[str]]:
+    "Update Cargo `config.toml` text with `desired` local patches, preserving foreign entries; return `(updated_text, added, removed)`."
     root = root.resolve()
-    pkgs = _local_crates(root)
-    crates = {pkg["name"]: d for pkg, d in pkgs}
-    required = _registry_requirements(root)
-    desired = {"crates-io": {name: str(d) for name, d in crates.items() if name in required}}
-    for url, entries in _git_dep_tables(root, crates).items(): desired[url] = {name: str(d) for name, d in entries.items()}
-    config = root/".cargo"/"config.toml"
-    doc = tomlkit.parse(config.read_text()) if config.exists() else tomlkit.document()
+    cfg_dir = (config_dir or root/".cargo").resolve()
+    doc = tomlkit.parse(text) if text else tomlkit.document()
     old = {u: dict(e) for u, e in doc.get("patch", {}).items() if isinstance(e, dict)}
     if root_dir or 'root-dir' in doc.get('unstable', {}): _toml_table(doc, 'unstable')['root-dir'] = str(root)
     if "quiet" not in doc.get("term", {}): _toml_table(doc, "term")["quiet"] = True
     def inside(spec):
         if not isinstance(spec, dict) or not (p := spec.get("path")): return False
         p = Path(p).expanduser()
-        return (p if p.is_absolute() else config.parent/p).resolve().is_relative_to(root)
+        return (p if p.is_absolute() else cfg_dir/p).resolve().is_relative_to(root)
     tables = {}
     for url, entries in old.items():
         if foreign := {n: s for n, s in entries.items() if not inside(s)}: tables[url] = foreign
@@ -972,12 +1019,32 @@ def _sync_cargo_patches(root: Path, root_dir=False) -> tuple[list[str], list[str
             patch[url] = t
         doc["patch"] = patch
     elif "patch" in doc: del doc["patch"]
-    config.parent.mkdir(exist_ok=True)
-    if not write_if_changed(config, tomlkit.dumps(doc)): return [], []
+    rendered = tomlkit.dumps(doc)
+    if rendered == text: return rendered, [], []
     before = {n for entries in old.values() for n in entries}
     after = {n for entries in tables.values() for n in entries}
     added, removed = _entry_changes(before, after)
-    return sorted(added), sorted(removed)
+    return rendered, sorted(added), sorted(removed)
+
+def _sync_cargo_patches(root: Path, root_dir=False) -> tuple[list[str], list[str]]:
+    """Regenerate workspace Cargo patches, default to quiet output, and return (added, removed).
+
+    A local crate gets a `[patch.crates-io]` entry only where some local manifest requires it from crates.io
+    (`_registry_requirements`); Cargo uses no other patch. A member's git dep on a local crate gets an entry under
+    that URL. Builds anywhere under `root` then use the checkouts: the cargo analog of editable installs. Only
+    entries whose path is inside `root` are managed; entries pointing elsewhere (and any other config sections) are
+    kept as-is, and a kept entry wins over a generated one of the same name. An enabled `[unstable] root-dir`
+    follows the actual root; `root_dir` enables it."""
+    root = root.resolve()
+    crates = {pkg["name"]: d for pkg, d in _local_crates(root)}
+    desired = {"crates-io": {name: str(d) for name, d in crates.items() if name in _registry_requirements(root)}}
+    for url, entries in _git_dep_tables(root, crates).items(): desired[url] = {name: str(d) for name, d in entries.items()}
+    config = root/".cargo"/"config.toml"
+    before = config.read_text() if config.exists() else ""
+    rendered, added, removed = sync_cargo_patches_toml(before, desired, root, config.parent, root_dir=root_dir)
+    config.parent.mkdir(exist_ok=True)
+    if not write_if_changed(config, rendered): return [], []
+    return added, removed
 
 _SCCACHE_AWS_PROFILE = "r2-sccache"
 
@@ -1241,18 +1308,16 @@ _VP_AGE_EXCLUDES = (
     ("tsrs", ("tsrs", "@tsrs/*")),
 )
 
-def _sync_ws_pnpm_workspace(root: Path, members: list[Path], toolchain: dict[str, str] = None) -> tuple[list[str], list[str]]:
-    "Generate/update `pnpm-workspace.yaml`, applying Vite+ toolchain overrides and merging `pnpm-workspace.shared.yaml`; return `(added, removed)` packages."
-    path = root/"pnpm-workspace.yaml"
-    before = path.read_text() if path.exists() else ""
-    data = _yaml_load(path) if path.exists() else {}
+def merge_pnpm_workspace(data: dict, member_rels: list[str], root: Path, shared: dict = None,
+    toolchain: dict[str, str] = None) -> tuple[dict, list[str], list[str]]:
+    "Merge workspace packages, Vite+ toolchain overrides, and shared pnpm-workspace settings; return `(updated, added, removed)`."
+    data = dict(data)
     cur = list(data.get("packages") or [])
     data.setdefault("linkWorkspacePackages", "deep")
     data.setdefault("preferWorkspacePackages", True)
     data.setdefault("minimumReleaseAge", 1440)
-    shared = root/"pnpm-workspace.shared.yaml"
-    shared_data = _yaml_load(shared) if shared.exists() else {}
-    shared_ov = shared_data.get("overrides") if isinstance(shared_data.get("overrides"), dict) else {}
+    shared = shared or {}
+    shared_ov = shared.get("overrides") if isinstance(shared.get("overrides"), dict) else {}
     if toolchain:
         ov = dict(data.get("overrides") or {})
         if core_v := toolchain.get("vite-plus-core"):
@@ -1264,32 +1329,45 @@ def _sync_ws_pnpm_workspace(root: Path, members: list[Path], toolchain: dict[str
             if "vitest" not in shared_ov: ov["vitest@*"] = vitest_v
             else: ov.pop("vitest@*", None)
         if ov: data["overrides"] = ov
-    if shared_data: _merge_shared(data, shared_data)
+    if shared: _merge_shared(data, shared)
     if toolchain and data.get("minimumReleaseAge"):
         ex = [p for k, pats in _VP_AGE_EXCLUDES if toolchain.get(k) for p in pats]
         if toolchain.get("vite-plus-core") and "@voidzero-dev/vite-plus-*" not in ex: ex.append("@voidzero-dev/vite-plus-core")
         if ex: data["minimumReleaseAgeExclude"] = ex + [e for e in (data.get("minimumReleaseAgeExclude") or []) if e not in ex]
     cur_after = list(data.get("packages") or [])
     kept = [e for e in cur_after if any(c in e for c in "*?[") or not (root/e).resolve().is_relative_to(root.resolve())]
-    new = kept + [e for e in (_rel_ws_path(root, d) for d in members) if e not in kept]
+    new = kept + [e for e in member_rels if e not in kept]
     data["packages"] = new
+    return data, *_entry_changes(cur, new)
+
+def _sync_ws_pnpm_workspace(root: Path, members: list[Path], toolchain: dict[str, str] = None) -> tuple[list[str], list[str]]:
+    "Generate/update `pnpm-workspace.yaml`, applying Vite+ toolchain overrides and merging `pnpm-workspace.shared.yaml`; return `(added, removed)` packages."
+    path, shared = root/"pnpm-workspace.yaml", root/"pnpm-workspace.shared.yaml"
+    before = path.read_text() if path.exists() else ""
+    data, added, removed = merge_pnpm_workspace(_yaml_load(path) if path.exists() else {}, [_rel_ws_path(root, d) for d in members],
+        root, _yaml_load(shared) if shared.exists() else {}, toolchain=toolchain)
     rendered = yaml.safe_dump(data, sort_keys=False)
     if rendered == before: return [], []
     path.write_text(rendered)
-    return _entry_changes(cur, new)
+    return added, removed
 
-def _sync_ws_package_json(root: Path, toolchain: dict[str, str] = None) -> bool:
-    "Maintain root `package.json`, applying the global `vite-plus` version and merging optional `package.json.shared`."
-    path = root/"package.json"
-    data = json.loads(path.read_text()) if path.exists() else {}
-    before = json.dumps(data)
+def merge_ws_package_json(data: dict, shared: dict = None, toolchain: dict[str, str] = None) -> dict:
+    "Merge root `package.json` settings with Vite+ version and optional shared overrides."
+    data = dict(data)
     data["private"] = True
     data.pop("workspaces", None)
     if toolchain and (vp_v := toolchain.get("vite-plus")): data["devDependencies"] = {**data.get("devDependencies", {}), "vite-plus": vp_v}
-    shared = root/"package.json.shared"
-    if shared.exists(): _merge_shared(data, json.loads(shared.read_text()))
-    if json.dumps(data) == before: return False
-    path.write_text(json.dumps(data, indent=2) + "\n")
+    if shared: _merge_shared(data, shared)
+    return data
+
+def _sync_ws_package_json(root: Path, toolchain: dict[str, str] = None) -> bool:
+    "Maintain root `package.json`, applying the global `vite-plus` version and merging optional `package.json.shared`."
+    path, shared = root/"package.json", root/"package.json.shared"
+    data = json.loads(path.read_text()) if path.exists() else {}
+    before = json.dumps(data)
+    updated = merge_ws_package_json(data, json.loads(shared.read_text()) if shared.exists() else None, toolchain=toolchain)
+    if json.dumps(updated) == before: return False
+    path.write_text(json.dumps(updated, indent=2) + "\n")
     return True
 
 def _js_graph(members: list[Path], wasm_pkgs: dict = None):
