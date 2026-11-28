@@ -1,14 +1,9 @@
-r"Build, test and install Cargo artifacts for mixed Rust/Python projects."
-import json, os, re, shutil, signal, subprocess, sys, sysconfig, tempfile, time
-from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
-from pathlib import Path
-from typing import NamedTuple
-from xml.etree import ElementTree
-from . import store
-from .procs import bounded, JOB_ENV
-from ._toml import tomllib
+r"Build and install Cargo artifacts for mixed Rust/Python projects."
+
+__all__ = ["ConfigError", "settings", "cargo", "members", "sources", "build", "replace", "develop", "stage_binaries"]
+
+import json, os, re, shutil, subprocess, sys, sysconfig
+from fastcore.xtras import Path
 
 
 class ConfigError(ValueError):
@@ -17,14 +12,15 @@ class ConfigError(ValueError):
 
 def settings(root):
     "Read the project's tool configuration."
-    return tomllib.loads((Path(root).expanduser()/'pyproject.toml').read_text()).get('tool', {})
+    return (Path(root).expanduser()/'pyproject.toml').read_toml().get('tool', {})
 
 
-def _dev_profile(root): return settings(root).get('fastws', {}).get('dev-profile', 'release') if (root/'pyproject.toml').exists() else 'release'
+def _dev_profile(root):
+    return settings(root).get('fastws', {}).get('dev-profile', 'release') if (root/'pyproject.toml').exists() else 'release'
 
 
 def _cargo_command(*args, env=None):
-    "One Cargo and optional shared paths for every launch, including nextest's subordinate Cargo calls."
+    "One Cargo and optional shared target path for every fastws Cargo call."
     from .core import _fastws_cfg, _ws_root
     environment = os.environ | (env or {})
     workspace = _ws_root()
@@ -33,6 +29,7 @@ def _cargo_command(*args, env=None):
     executable = str(workspace/Path(configured).expanduser()) if configured else 'cargo'
     if 'cargo-target-dir' in cfg: environment.setdefault('CARGO_TARGET_DIR', str(workspace/Path(cfg['cargo-target-dir']).expanduser()))
     return [executable, *args], environment | {'CARGO': executable}
+
 
 def cargo(root, *args, env=None):
     "Run Cargo in the project and return its standard output. A failure raises `CalledProcessError`, holding Cargo's standard error."
@@ -43,252 +40,6 @@ def cargo(root, *args, env=None):
 def members(root):
     "The manifests of the workspace's member packages."
     return {Path(p['manifest_path']) for p in json.loads(cargo(root, 'metadata', '--no-deps', '--format-version', '1'))['packages']}
-
-
-_TEST = re.compile(r'^test (.+) \.\.\. (ok|FAILED|ignored)')
-_FAILURE = re.compile(r'^---- (.+) std(?:out|err) ----$')
-
-
-class Diagnostic(NamedTuple):
-    "A compiler message at its primary span, read from Cargo's JSON messages."
-    path:str; line:int; col:int; level:str; message:str
-    code:str|None=None # The error code or lint, such as `E0308` or `clippy::too_many_lines`
-    def __str__(self): return f'{self.level}{f"[{self.code}]" if self.code else ""}: {self.path}:{self.line}: {self.message}'
-
-
-def _run(root, args, env=None, diagnostics=True):
-    "Run the Cargo subcommand and options `args` in `root`, with the environment variables `env` set: its exit status, its output, each `Diagnostic` once, and Cargo's other JSON messages, such as artifacts. With `diagnostics`, Cargo writes JSON messages and the output renders each compiler message short; without, the output is as Cargo printed it."
-    nextest = args[0] == 'nextest'
-    flags = (('--cargo-message-format=json,json-diagnostic-short' if nextest else '--message-format=json-diagnostic-short'),) if diagnostics else ()
-    at = 2 if nextest else 1
-    cmd, env = _cargo_command(*args[:at], *flags, *args[at:], env=env)
-    # nextest's final JSON can lack a newline; stderr must not join its records.
-    p = bounded(cmd, seconds=None, merge=False, cwd=root, env=env)
-    if log := env.get('FASTWS_CARGO_LOG'):
-        with Path(log).expanduser().open('a') as capture: capture.write(p.stdout + '\n' + p.stderr)
-    if not diagnostics: return p.returncode, p.stdout + p.stderr, [], []
-    text, found, rest = [], [], []
-    for line in p.stdout.splitlines(keepends=True):
-        if not line.startswith('{'): text.append(line); continue
-        m = json.loads(line)
-        if m.get('reason') != 'compiler-message': rest.append(m); continue
-        msg = m['message']
-        text.append(msg['rendered'])
-        if s := next((s for s in msg['spans'] if s['is_primary']), None):
-            found.append(Diagnostic(s['file_name'], s['line_start'], s['column_start'], msg['level'], msg['message'], (msg['code'] or {}).get('code')))
-    return p.returncode, ''.join(text) + p.stderr, list(dict.fromkeys(found)), rest
-
-
-def _lines(text, n=20, tail=False):
-    "Up to `n` lines of `text` (None: all), indented, from its end if `tail`, with a count of the lines left out."
-    lines = text.splitlines()
-    if n is None or len(lines) <= n: return [f'    {l}' for l in lines]
-    shown = [f'    {l}' for l in (lines[-n:] if tail else lines[:n])]
-    more = f'    … {len(lines)-n} more lines'
-    return [more, *shown] if tail else [*shown, more]
-
-
-@dataclass
-class Suite:
-    "What one native test binary printed."
-    name:str # The target source, such as `tests/core.rs` or `unittests src/lib.rs`
-    output:str # Everything the binary printed, standard output and standard error merged
-    tests:dict # Each test's outcome: `ok`, `FAILED` or `ignored`
-    failures:dict # Each failing test's captured output
-    summary:str # libtest's `test result:` line, empty for a binary that crashed or has its own harness
-    failed:bool # Did the binary exit unsuccessfully?
-    timed_out:bool=False # Was the binary killed for running out of time?
-
-    @classmethod
-    def read(cls, name, lines, returncode, timed_out=False):
-        "Read one binary's lines and exit status, and whether it was killed for running out of time."
-        failures, current, in_failures = {}, None, False
-        for line in lines:
-            if line in ('successes:', 'failures:'): current, in_failures = None, line == 'failures:'
-            elif in_failures and (m := _FAILURE.match(line)): current = failures.setdefault(m[1], [])
-            elif current is not None: current.append(line)
-        return cls(name, '\n'.join(lines), {m[1]: m[2] for l in lines if (m := _TEST.match(l))},
-            {k: '\n'.join(v).strip('\n') for k,v in failures.items()},
-            next((l for l in lines if l.startswith('test result: ')), ''), bool(returncode), timed_out)
-
-    def __str__(self):
-        n = Counter(self.tests.values())
-        status = ', '.join(f'{n[o]} {w}' for o,w in [('ok', 'passed'), ('FAILED', 'failed'), ('ignored', 'ignored')] if n[o])
-        if self.failed and not n['FAILED']:
-            end = 'ran out of time' if self.timed_out else 'failed'
-            status = f'{status}, then {end}' if status else end
-        time = f' in {m[1]}' if (m := re.search(r'finished in (\S+)$', self.summary)) else ''
-        return f'{self.name}: {status or "ok"}{time}'
-
-
-@dataclass
-class Results:
-    "A Cargo run's outcome, its compiler messages and, for tests, each native test binary's results. It displays as a summary: the outcome, the compiler messages with errors first, each binary that ran tests, and each failure's output."
-    command:str # The Cargo subcommand, such as `test` or `clippy`
-    returncode:int
-    text:str # The build's messages and each binary's merged standard output and standard error
-    diagnostics:list # Each `Diagnostic` from the build, before the first binary ran
-    suites:list=field(default_factory=list) # Each test binary's `Suite`, in execution order
-    seconds:float=0 # Wall time spent executing native test binaries, excluding compilation
-
-    @property
-    def ok(self): return self.returncode == 0
-
-    def summary(self, lines:int|None=20):
-        "The outcome, compiler messages, each binary's result and each failure's output, with up to `lines` lines of each output (None: all)"
-        res = [f'cargo {self.command} passed' if self.ok else f'cargo {self.command} failed with exit status {self.returncode}']
-        diags = sorted(self.diagnostics, key=lambda d: d.level != 'error')
-        res += [str(d) for d in diags[:lines]]
-        if lines is not None and len(diags) > lines: res.append(f'{len(diags)-lines} more compiler messages in `diagnostics`')
-        ran = [s for s in self.suites if s.tests or not s.summary]
-        for s in ran:
-            res.append(str(s))
-            for t,out in s.failures.items(): res += [f'  FAILED {t}', *_lines(out, lines)]
-            if s.failed and not s.failures: res += _lines(s.output, lines, tail=True)
-        if idle := len(self.suites) - len(ran): res.append(f'{idle} test binaries ran no tests')
-        if not (self.ok or self.suites or diags): res += _lines(self.text, lines, tail=True)
-        return '\n'.join(res)
-    __repr__ = summary
-
-
-def check(
-    root, # A Cargo package or workspace (expands `~`)
-    *args, # The Cargo subcommand and its options, such as `'clippy', '--all-targets', '--', '-W', 'clippy::pedantic'`; none: `check --all-targets`
-    env:dict=None, # Environment variables to set for the run, such as `{'CLIPPY_CONF_DIR': '/path/to/review'}`
-    diagnostics:bool=True, # Ask Cargo for JSON compiler messages? False runs a subcommand that rejects `--message-format`, such as `llvm-lines`, with no diagnostics
-)->Results:
-    "Run a Cargo subcommand and return its `Results`, with each compiler message as a `Diagnostic`. A failing run is a result, not an exception."
-    args = args or ('check', '--all-targets')
-    return Results(args[0], *_run(Path(root).expanduser(), args, env, diagnostics)[:3])
-
-
-def _bounded(cmd, timeout, **kwargs):
-    "`bounded(cmd, timeout, merge=True, **kwargs)`, and whether it ran out of time. Outside `FASTWS_JOB`, a timeout gives a killed process's result; inside a marked job, it raises so the job's owner can clean up descendants."
-    try: return bounded(cmd, timeout, merge=True, **kwargs), False
-    except TimeoutError as e:
-        if os.environ.get(JOB_ENV): raise
-        return subprocess.CompletedProcess(cmd, -signal.SIGKILL, f'{e}\n'), True
-
-
-def _suite_name(m):
-    "The `Suite` name of the test binary that Cargo artifact `m` describes: its target's source, prefixed `unittests ` unless it's an integration test."
-    name = Path(m['target']['src_path']).relative_to(Path(m['manifest_path']).parent).as_posix()
-    return name if 'test' in m['target']['kind'] else 'unittests ' + name
-
-
-def _binary_id(m, packages):
-    "nextest's id for the test binary that Cargo artifact `m` describes, such as `app`, `app::more` or `app::bin/app`. `packages` maps package ids to names."
-    pkg, kind, name = packages[m['package_id']], m['target']['kind'][0], m['target']['name']
-    if kind == 'test': return f'{pkg}::{name}'
-    return f'{pkg}::{kind}/{name}' if kind in ('bin', 'example', 'bench') else pkg
-
-
-def _junit(path, names):
-    "Each binary's `Suite` from nextest's JUnit report at `path`. `names` maps nextest's binary ids to suite names. Ignored tests don't appear."
-    suites = []
-    for ts in ElementTree.parse(path).getroot().iter('testsuite'):
-        tests, failures, late = {}, {}, False
-        for tc in ts.iter('testcase'):
-            t, bad = tc.get('name'), next(iter(tc.findall('failure') + tc.findall('error')), None)
-            tests[t] = 'ok' if bad is None else 'FAILED'
-            if bad is None: continue
-            failures[t] = '\n'.join(s for s in (tc.findtext('system-out', '').strip('\n'), tc.findtext('system-err', '').strip('\n') or bad.text or '') if s)
-            late |= 'timeout' in bad.get('type', '')
-        suites.append(Suite(names.get(ts.get('name'), ts.get('name')), '\n\n'.join(failures.values()), tests, failures, '', bool(failures), late))
-    return suites
-
-
-def _nextest(root, args, test_args, env, timeout, artifacts, reuse, profile='default'):
-    "Run captured test binaries without entering Cargo's build phase, under the profile's execution timeout."
-    metadata, binaries = reuse
-    packages = {p['id']: p['name'] for p in metadata['packages']}
-    names = {_binary_id(m, packages): _suite_name(m) for m in artifacts}
-    with tempfile.TemporaryDirectory() as d:
-        report, tool = Path(d)/'junit.xml', Path(d)/'fastws.toml'
-        cargo_meta, binary_meta = Path(d)/'cargo.json', Path(d)/'binaries.json'
-        cargo_meta.write_text(json.dumps(metadata))
-        binary_meta.write_text(json.dumps(binaries))
-        tool.write_text(f'[profile.{profile}.junit]\npath = {json.dumps(str(report))}\n')
-        flags = ('--no-fail-fast',) if '--no-fail-fast' in args else ()
-        cmd, env = _cargo_command('nextest', 'run', '--cargo-metadata', cargo_meta, '--binaries-metadata', binary_meta,
-            '--tool-config-file', f'fastws:{tool}', '--profile', profile, '--show-progress=none', '--color=never', *flags,
-            *(('--', *test_args) if test_args else ()), env=env)
-        start = time.monotonic()
-        p, late = _bounded(cmd, timeout, cwd=root, env=env)
-        suites = _junit(report, names) if report.exists() else [Suite('nextest', p.stdout, {}, {}, '', True, late)]
-    return p.returncode, p.stdout, suites, time.monotonic() - start
-
-
-def _libtest(root, args, test_args, env, timeout, artifacts):
-    "Run each built test binary in turn from its package directory under `timeout`: the first failing exit status, the output and each binary's `Suite`. Without `--no-fail-fast` in `args`, the first failing binary ends the run."
-    code, text, suites = 0, '', []
-    for m in artifacts:
-        package, name = Path(m['manifest_path']).parent, _suite_name(m)
-        p, late = _bounded([m['executable'], *test_args], timeout, cwd=package, env=os.environ | env | {'CARGO_MANIFEST_DIR': str(package)})
-        suites.append(Suite.read(name, p.stdout.splitlines(), p.returncode, late))
-        text += f'     Running {name} ({m["executable"]})\n' + p.stdout
-        if p.returncode:
-            code = code or p.returncode
-            if '--no-fail-fast' not in args: break
-    return code, text, suites
-
-
-def _nextest_profiles(root):
-    "The nextest profiles that `root`'s `.config/nextest.toml` defines, `default` included, or None without that file."
-    config = root/'.config/nextest.toml'
-    return {'default', *tomllib.loads(config.read_text()).get('profile', {})} if config.exists() else None
-
-
-def run_tests(
-    root, # A Cargo package or workspace (expands `~`), or a list of them
-    *args, # Cargo build/selection options, such as `'--test', 'core'` or `'--profile', 'checked'`; `--no-fail-fast` runs every binary
-    test_args=(), # Arguments passed directly to each test binary, such as `('name', '--nocapture')`; nextest gets them after `--`
-    env:dict=None, # Environment variables to set for the run, such as `{'BASEDPL_COSTS': '1'}`
-    timeout:float=30, # Seconds that each native test binary, or each nextest run of one profile in one root, may take after building; None: no limit
-    profiles:tuple=('default',) # The nextest profiles to run in turn, each at once in every root whose `.config/nextest.toml` defines it
-)->Results:
-    "Build native tests once per root, with no time limit, then run Cargo's reported executables directly from their package directories. Where a root has `.config/nextest.toml`, `cargo nextest run` runs them instead, each test in its own process, once for each of `profiles` that its config defines, and each binary's results come from nextest's JUnit report. Several roots build in turn. Roots without nextest then run in turn, and each profile then runs in every root that defines it at once. Without `--no-fail-fast`, a failure ends the run after its binary, or after its profile. With several roots, each suite's name starts with its root's directory name, and with several profiles, with the profile. Source edits after building cannot trigger another build; results describe the compiled build, not the latest working tree. `timeout` bounds each binary, or each root's run of a profile, excluding compilation. Outside `FASTWS_JOB`, a run that runs out of time is reported as a failed suite with `timed_out` set. Inside a marked job, the timeout raises so its owner can clean up descendants. An omitted Cargo profile uses each root's tool.fastws.dev-profile, or release. Doctests are not run. This takes no timing lock: rustc's wrapper and tests that time own their holds."
-    roots = [Path(r).expanduser().resolve() for r in (root if isinstance(root, (list, tuple)) else [root])]
-    env = {'CARGO_TERM_QUIET': 'false', 'CARGO_TERM_COLOR': 'never'} | (env or {})
-    has_profile = any(a in ('-r', '--release', '--profile') or isinstance(a, str) and a.startswith('--profile=') for a in args)
-    text, found, built = '', [], []
-    for r in roots:
-        rargs = args if has_profile else (*args, '--profile', _dev_profile(r))
-        defined, reuse = _nextest_profiles(r), None
-        if defined is None: code, out, diags, rest = _run(r, ('test', '--no-run', *rargs), env)
-        else:
-            flags = [re.sub(r'^--profile(?==|$)', '--cargo-profile', str(a)) for a in rargs if a != '--no-fail-fast']
-            code, out, diags, rest = _run(r, ('nextest', 'list', '--list-type=binaries-only', '--message-format=json', '--ignore-default-filter', *flags), env)
-            if not code:
-                binaries, = (m for m in rest if 'reason' not in m)
-                host = binaries['rust-build-meta']['platforms']['host']['platform']['triple']
-                # Package filters use nextest's all-feature graph, not the features selected for compilation.
-                try: metadata = json.loads(cargo(r, 'metadata', '--format-version', '1', '--all-features', '--filter-platform', host, env=env))
-                except subprocess.CalledProcessError as e: return Results('test', e.returncode, text + out + e.stderr, found + diags)
-                reuse = metadata, binaries
-        text, found = text + out, found + diags
-        if code: return Results('test', code, text, found)
-        artifacts = [m for m in rest if m.get('reason') == 'compiler-artifact' and m['profile']['test'] and m.get('executable')]
-        built.append((r, rargs, artifacts, defined, reuse))
-    def named(r, p, suites):
-        "`suites`, freshly read, renamed for root `r` and profile `p` where several roots or profiles ran"
-        t = ' '.join(x for x in (r.name if len(roots) > 1 else '', p if p and len(profiles) > 1 else '') if x)
-        for s in suites: s.name = f'{t}: {s.name}' if t else s.name
-        return t, suites
-    fail_fast, code, suites, start = '--no-fail-fast' not in args, 0, [], time.monotonic()
-    for r, rargs, artifacts, defined, reuse in built:
-        if defined is not None: continue
-        c, out, ss = _libtest(r, rargs, test_args, env, timeout, artifacts)
-        text, suites, code = text + out, suites + named(r, None, ss)[1], code or c
-        if code and fail_fast: return Results('test', code, text, found, suites, time.monotonic() - start)
-    for p in profiles:
-        jobs = [(r, rargs, artifacts, reuse) for r, rargs, artifacts, defined, reuse in built if p in (defined or ())]
-        with ThreadPoolExecutor(max(len(jobs), 1)) as ex: runs = list(ex.map(lambda j: _nextest(j[0], j[1], test_args, env, timeout, j[2], j[3], p), jobs))
-        for (r, _, _, _), (c, out, ss, _) in zip(jobs, runs):
-            t, ss = named(r, p, ss)
-            text, suites, code = text + (f'     Nextest profile {p} in {r}\n' if t else '') + out, suites + ss, code or c
-        if code and fail_fast: break
-    return Results('test', code, text, found, suites, time.monotonic() - start)
 
 
 def sources(root):
@@ -318,7 +69,8 @@ def _maturin_flags(target, env):
         if flag not in flags and '-C'+flag not in flags: flags += ['-C', flag]
     return [], dict(env, CARGO_ENCODED_RUSTFLAGS='\x1f'.join(flags))
 
-_MANYLINUX_ALIASES = {'manylinux2014': '2.17', 'manylinux2010': '2.12', 'manylinux1': '2.5'}
+
+_MANYLINUX_ALIASES = dict(manylinux2014='2.17', manylinux2010='2.12', manylinux1='2.5')
 
 
 def _glibc_version(manylinux):
@@ -377,10 +129,12 @@ def build(
     if log := env.get('FASTWS_CARGO_LOG'):
         with Path(log).expanduser().open('a') as capture: capture.write(result.stdout)
     messages = [json.loads(line) for line in result.stdout.splitlines()]
+    pkg_names = {}
     for m in messages:
         if m.get('reason') != 'compiler-message': continue
-        name = tomllib.loads(Path(m['manifest_path']).read_text())['package']['name']
-        for line in m['message']['rendered'].splitlines(): print(f'[{name}] {line}', file=sys.stderr)
+        mp = m['manifest_path']
+        if mp not in pkg_names: pkg_names[mp] = Path(mp).read_toml()['package']['name']
+        for line in m['message']['rendered'].splitlines(): print(f'[{pkg_names[mp]}] {line}', file=sys.stderr)
     result.check_returncode()
     workspace = members(root)
     return [m for m in messages if m.get('reason') == 'compiler-artifact' and Path(m['manifest_path']) in workspace]
@@ -395,45 +149,36 @@ def replace(source, destination):
     return destination
 
 
-def develop(root, *, profile=None, env=None):
-    "Serialize this project's cooperating develop runs through build, artifact capture, installation, generator and wheel data. An omitted profile uses tool.fastws.dev-profile, or release. Raw Cargo commands do not take this lock."
+def develop(root, *, profile=None, env=None, local=False):
+    "Build and atomically install a mixed Rust/Python project's extension and opted-in binaries. With `local`, place the extension inside `<root>/<python-source>/` without modifying the active venv."
     root = Path(root).expanduser()
-    with store.building(root) as started:
-        tool = settings(root)
-        cfg = tool['maturin']
-        bin_only = cfg.get('bindings') == 'bin'
-        if not bin_only and 'python-source' not in cfg: raise ConfigError(r'cargo develop requires tool.maturin.python-source')
-        binaries = bin_only or tool.get('fastws', {}).get('native-binaries', False)
-        artifacts = build(root, library=not bin_only, binaries=binaries, profile=profile or _dev_profile(root), env=env)
-        env = Path(os.environ.get('VIRTUAL_ENV', sys.prefix))
-        scripts = env/('Scripts' if os.name == 'nt' else 'bin')
-        exes = [Path(m['executable']) for m in artifacts if binaries and m.get('executable')]
-        files = {f'bin/{e.name}': e for e in exes}
-        paths = {scripts/e.name: f'bin/{e.name}' for e in exes}
-        built = list(exes)
-        if not bin_only:
-            artifact, = [m for m in artifacts if 'cdylib' in m['target']['crate_types']]
-            lib, = [Path(f) for f in artifact['filenames'] if Path(f).suffix in ('.dylib', '.so', '.dll')]
-            module = cfg.get('module-name', artifact['target']['name'])
-            src = root/cfg['python-source']
-            ext = src/Path(*module.split('.'))
-            ext = ext.with_name(ext.name + sysconfig.get_config_var('EXT_SUFFIX'))
-            package = src/module.split('.')[0]
-            files |= {f'python/{f.relative_to(src)}': f for f in package.rglob('*') if f.is_file() and f != ext and '__pycache__' not in f.parts}
-            files[f'python/{ext.relative_to(src)}'] = lib
-            paths[ext] = f'python/{ext.relative_to(src)}'
-            built.insert(0, lib)
-        with store.access():
-            kept = store.keep(root, files, dict.fromkeys(f for a in built for f in store.dep_files(a)), started)
-            store.install(root, kept, paths)
-        store.collect()
-        if generator := tool.get('fastws', {}).get('post-develop-module'):
-            subprocess.run([sys.executable, '-m', generator], cwd=root, check=True)
-        # Editable builds through `build_backend` don't install the wheel's data files, which a wheel install puts under the prefix.
-        if 'data' in cfg:
-            data = root/cfg['data']/'data'
-            for f in data.rglob('*'):
-                if f.is_file(): replace(f, env/f.relative_to(data))
+    tool = settings(root)
+    cfg = tool['maturin']
+    bin_only = cfg.get('bindings') == 'bin'
+    if not bin_only and 'python-source' not in cfg: raise ConfigError(r'cargo develop requires tool.maturin.python-source')
+    binaries = bin_only or tool.get('fastws', {}).get('native-binaries', False)
+    artifacts = build(root, library=not bin_only, binaries=binaries, profile=profile or _dev_profile(root), env=env)
+    py_src = None if bin_only else root/cfg['python-source']
+    if not bin_only:
+        artifact, = [m for m in artifacts if 'cdylib' in m['target']['crate_types']]
+        lib, = [Path(f) for f in artifact['filenames'] if Path(f).suffix in ('.dylib', '.so', '.dll')]
+        module = cfg.get('module-name', artifact['target']['name'])
+        ext = py_src/Path(*module.split('.'))
+        replace(lib, ext.with_name(ext.name + sysconfig.get_config_var('EXT_SUFFIX')))
+    venv = Path(os.environ.get('VIRTUAL_ENV', sys.prefix))
+    if not local:
+        scripts = venv/('Scripts' if os.name == 'nt' else 'bin')
+        for m in artifacts:
+            if binaries and (exe := m.get('executable')): replace(Path(exe), scripts/Path(exe).name)
+    if generator := tool.get('fastws', {}).get('post-develop-module'):
+        gen_env = os.environ | (env or {})
+        if local and py_src: gen_env['PYTHONPATH'] = os.pathsep.join(filter(None, [str(py_src), gen_env.get('PYTHONPATH')]))
+        subprocess.run([sys.executable, '-m', generator], cwd=root, env=gen_env, check=True)
+    # Editable builds through `build_backend` don't install the wheel's data files, which a wheel install puts under the prefix.
+    if not local and 'data' in cfg:
+        data = root/cfg['data']/'data'
+        for f in data.rglob('*'):
+            if f.is_file(): replace(f, venv/f.relative_to(data))
 
 
 def stage_binaries(root, profile=None, target=None, features=None, all_features=False, no_default_features=False,

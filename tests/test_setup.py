@@ -1,5 +1,5 @@
 import os, shutil, subprocess, pytest
-from fastws._toml import tomllib
+import tomllib
 import fastws.core as core
 
 

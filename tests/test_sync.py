@@ -95,27 +95,55 @@ My_Pkg = { path = "../somewhere", editable = true }
         assert other == 'other[keep]' and len(data['project']['dependencies']) == 2
         assert data['tool']['uv']['sources'] == {'My_Pkg': {'path': '../somewhere', 'editable': True}}
 
-@pytest.mark.skipif(os.name == 'nt', reason='Windows has no timing lock, so no rustc-lock script')
-def test_rustc_wrapper_keeps_another_tools_wrapper(tmp_path):
-    config, script, wrap = tmp_path/'.cargo'/'config.toml', tmp_path/'.cargo'/'rustc-lock', tmp_path/'wrap'
-    wrap.write_text('#!/bin/sh\nprintf "wrapped:%s" "$*"\n')
-    wrap.chmod(0o755)
+@pytest.mark.skipif(os.name == 'nt', reason='Unix shell wrapper test')
+def test_rustc_wrapper_preserves_custom_and_migrates_legacy(tmp_path):
+    config, script, legacy, wrap = tmp_path/'.cargo'/'config.toml', tmp_path/'.cargo'/'rustc-wrapper', tmp_path/'.cargo'/'rustc-lock', tmp_path/'wrap'
     config.parent.mkdir()
     config.write_text(f'[build]\nrustc-wrapper = "{wrap}"\n')
-    for _ in range(2):
-        core._sync_cargo_wrapper(tmp_path)
-        assert core.tomllib.loads(config.read_text())['build']['rustc-wrapper'] == str(script)
-        assert subprocess.run([str(script), 'hi'], capture_output=True, text=True, check=True).stdout == 'wrapped:hi'
+    core._sync_cargo_wrapper(tmp_path)
+    assert core.tomllib.loads(config.read_text())['build']['rustc-wrapper'] == str(wrap)
+    assert not script.exists()
+
+    # Migrates legacy python rustc-lock to minimal #!/bin/sh wrapper with SCCACHE_CONF
+    fake_bin = tmp_path/'bin'
+    fake_bin.mkdir()
+    sc = fake_bin/'sccache'
+    sc.write_text('#!/bin/sh\nprintf "conf=%s args=%s" "$SCCACHE_CONF" "$*"\n')
+    sc.chmod(0o755)
+    legacy.write_text('#!/usr/bin/env python3\n')
+    (tmp_path/'.cargo'/'sccache.toml').write_text('[cache.disk]\ndir = "/tmp/sc"\n')
+    config.write_text(f'[build]\nrustc-wrapper = "{legacy}"\n')
+    core._sync_cargo_wrapper(tmp_path, env={'PATH': str(fake_bin)})
+    assert not legacy.exists()
+    assert core.tomllib.loads(config.read_text())['build']['rustc-wrapper'] == str(script)
+    assert subprocess.run([str(script), 'hi'], capture_output=True, text=True, check=True).stdout == f'conf={tmp_path/".cargo/sccache.toml"} args=hi' 
 
 
 def test_remove_from_pyproject(tmp_path):
     pyproject = tmp_path/'pyproject.toml'
-    pyproject.write_text('[project]\nname = "uvws"\ndependencies = [\n    "alpha",\n    "mytool",\n]\n\n[tool.uv.sources]\nalpha = { workspace = true }\nmytool = { path = "../private/mytool", editable = true }\n')
+    pyproject.write_text('[project]\nname = "uvws"\ndependencies = [\n    "alpha",\n    "mytool",\n]\n\n[tool.uv.workspace]\nmembers = ["alpha", "keep"]\n\n[tool.uv.sources]\nalpha = { workspace = true }\nmytool = { path = "../private/mytool", editable = true }\n')
 
-    assert core._remove_from_pyproject(pyproject, ['Alpha']) == ['alpha']  # case-insensitive
+    assert core._remove_from_pyproject(pyproject, ['Alpha'], ['alpha']) == ['alpha']  # case-insensitive
     content = pyproject.read_text()
     assert 'alpha' not in content
+    assert '"keep"' in content
     assert 'mytool = { path = "../private/mytool", editable = true }' in content  # path sources survive
+
+
+def test_sync_ws_members(tmp_path):
+    pyproject = tmp_path/'pyproject.toml'
+    pyproject.write_text('[project]\nname = "ws"\n\n[tool.uv.workspace]\nmembers = ["./*", "nested/pkg"]\nexclude = ["_priv", "rustonly"]\n\n[tool.fastws]\nexclude = ["skipme"]\n')
+    for name, body in [('good', '[project]\nname = "good"\n'), ('skipme', '[project]\nname = "skipme"\n'),
+        ('tmpl', '[project]\nname = "{repo}"\n'), ('_priv', '[project]\nname = "priv"\n')]:
+        (tmp_path/name).mkdir()
+        (tmp_path/name/'pyproject.toml').write_text(body)
+    (tmp_path/'rustonly').mkdir()
+    (tmp_path/'rustonly'/'Cargo.toml').write_text('[package]\nname = "r"\n')
+    added, removed = core._sync_ws_members(pyproject, tmp_path)
+    ws = core.tomllib.loads(pyproject.read_text())['tool']['uv']['workspace']
+    assert ws == {'members': ['nested/pkg', 'good']}
+    assert added == ['good'] and removed == ['./*']
+    assert core._sync_ws_members(pyproject, tmp_path) == ([], [])
 
 
 def test_ws_remove_refuses_unsafe_repos(tmp_path):
@@ -151,7 +179,7 @@ quiet = true
 foreign = {{ path = "/elsewhere/foreign" }}
 gone = {{ path = "{tmp_path}/gone" }}
 ''')
-    config.write_text(core._replace_table(config.read_text(), 'unstable', 'checksum-freshness = true'))
+    config.write_text(config.read_text() + '\n[unstable]\nchecksum-freshness = true\n')
     crate1, helper = tmp_path/'crate1', tmp_path/'helper'
     crate1.mkdir()
     helper.mkdir()

@@ -7,7 +7,7 @@ name = "fastws-cli"
 dynamic = ["version"]
 description = "Fast workspace tools for multi-repo management"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "Apache-2.0"
 authors = [{ name = "Jeremy Howard" }]
 classifiers = [
@@ -16,30 +16,32 @@ classifiers = [
 ]
 
 dependencies = [
-  "fastcore>=2.2.33",
-  "fastgit>=0.1.2",
+  "fastcore>=2.3.3",
+  "fastgit>=0.1.6",
   "ghapi>=2.0.6",
   "packaging",
   "pyyaml",
-  "rich",
+  "tomlkit>=0.13",
   "maturin>=1.13,<2.0",
-  "tomli; python_version < '3.11'",
 ]
 
 [project.optional-dependencies]
 dev = [
   "fastship",
-  "python-fastllm",
   "build",
   "twine",
   "pytest",
   "pytest-asyncio",
 ]
+news = [
+  "aidialog",
+  "python-fastllm",
+  "rich",
+]
 
 [project.scripts]
 cargo-develop = "fastws.core:cargo_develop"
 cargo-stage = "fastws.core:cargo_stage"
-cargo-wait = "fastws.core:cargo_wait"
 ws-setup = "fastws.core:ws_setup"
 ws-clone = "fastws.core:ws_clone"
 ws-pull = "fastws.core:ws_pull"
@@ -56,6 +58,7 @@ ws-news = "fastws.news:ws_news"
 Homepage = "https://github.com/AnswerDotAI/fastws"
 
 
+Documentation = "https://AnswerDotAI.github.io/fastws/"
 [tool.setuptools.dynamic]
 version = { attr = "fastws.__version__" }
 

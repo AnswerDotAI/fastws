@@ -2,14 +2,14 @@
 
 __all__ = ["ws_news"]
 
-import json, sys, tempfile
+import json, sys
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from subprocess import CalledProcessError
 
 from aidialog.msg_parts import Text, mk_msg
 from fastcore.parallel import parallel_async_gen
 from fastcore.script import call_parse
+from fastcore.xtras import atomic_save
 from fastgit import Git
 from fastllm.acomplete import acomplete
 from fastllm.types import sonn
@@ -89,8 +89,7 @@ async def _repo_news(entry, since, until, commits, model, max_chars):
     return f'## {name}\n\n{info}\n\n{summary}\n'
 
 def _save_checkpoint(path, state):
-    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as f: json.dump(state, f, indent=2)
-    Path(f.name).replace(path)
+    with atomic_save(path, mode='w') as f: json.dump(state, f, indent=2)
 
 @call_parse(pos=['project'])
 async def ws_news(

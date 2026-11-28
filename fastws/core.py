@@ -1,23 +1,23 @@
 "Fast workspace tools for multi-repo management."
 
-__all__ = ["ws_setup", "ws_clone", "ws_pull", "ws_status", "ws_branches", "ws_build", "ws_sync", "ws_add", "ws_remove", "cargo_develop", "cargo_stage", "cargo_wait", "cargo_setup"]
+__all__ = ["ws_setup", "ws_clone", "ws_pull", "ws_status", "ws_branches", "ws_build", "ws_sync", "ws_add", "ws_remove", "cargo_develop", "cargo_stage", "cargo_setup"]
 
-import ast, configparser, fnmatch, json, os, re, shlex, shutil, subprocess, sys, tarfile, time
+import configparser, fnmatch, json, os, re, shlex, shutil, subprocess, sys, tarfile, time
 from pathlib import Path
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from fastcore.parallel import parallel_async_gen
+from fastcore.parallel import parallel_async, parallel_async_gen
 from fastcore.script import call_parse
+from fastcore.xdg import xdg_cache_home
+from fastcore.xtras import repo_details, write_if_changed
 from fastgit import Git
-from ghapi.core import dep_key
+from ghapi.core import EMPTY_TREE_SHA, dep_key
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
-import yaml
-
-from ._toml import tomllib
+import tomllib, tomlkit, yaml
 
 def _repo_lines(repos_file) -> list[str]:
     p = Path(repos_file)
@@ -68,18 +68,21 @@ def _repo_key(repo: str) -> str: return repo.strip().rstrip("/").removesuffix(".
 
 def _pkg_key(name: str) -> str: return canonicalize_name(name)
 
-def _toml_key(k: str) -> str: return k if re.fullmatch(r"[A-Za-z0-9_-]+", k) else json.dumps(k)
+def _toml_table(doc, *keys):
+    t = doc
+    for k in keys[:-1]: t = t.setdefault(k, tomlkit.table(is_super_table=True))
+    return t.setdefault(keys[-1], tomlkit.table())
 
-def _fmt_toml_val(v) -> str:
-    if isinstance(v, bool): return "true" if v else "false"
-    if isinstance(v, int): return str(v)
-    if isinstance(v, str): return json.dumps(v)
-    if isinstance(v, list): return "[" + ", ".join(_fmt_toml_val(x) for x in v) + "]"
-    raise SystemExit(f"Unsupported TOML value: {v!r}")
+def _toml_inline(d: dict):
+    t = tomlkit.inline_table()
+    t.update(d)
+    return t
 
-def _fmt_source(src: dict) -> str:
-    "A TOML inline table, e.g. `{ path = \"../x\", editable = true }`"
-    return "{ " + ", ".join(f"{_toml_key(k)} = {_fmt_toml_val(v)}" for k,v in src.items()) + " }"
+def _toml_array(values: list[str]):
+    a = tomlkit.array()
+    for v in values: a.add_line(v)
+    if values: a.add_line(indent="")
+    return a
 
 def _ws_root(workspace: str = "", repos_file: str = "repos.txt", pyproject_file: str = "pyproject.toml",
     template_file: str = "pyproject.tmpl") -> Path:
@@ -92,8 +95,10 @@ def _ws_root(workspace: str = "", repos_file: str = "repos.txt", pyproject_file:
     return Path.cwd().resolve()
 
 def _parse_github_repo(remote: str) -> str|None:
-    m = re.search(r"github\.com[:/](?P<owner>[^/]+)/(?P<repo>[^/]+?)(?:\.git)?/?$", remote.strip())
-    return f"{m['owner']}/{m['repo']}" if m else None
+    u = remote.strip().rstrip("/")
+    if not (m := re.search(r"github\.com[:/](.+)$", u)) or m.group(1).count("/") != 1: return None
+    owner, repo = repo_details(u)
+    return f"{owner}/{repo}" if owner and repo else None
 
 def _normalize_repo(repo: str) -> str:
     repo = repo.strip().rstrip("/").removesuffix(".git")
@@ -104,7 +109,7 @@ def _normalize_repo(repo: str) -> str:
 def _ws_cfg(root: Path):
     pyproject = root/"pyproject.toml"
     if not pyproject.exists(): return ["./*"], []
-    try: data = tomllib.loads(pyproject.read_text())
+    try: data = pyproject.read_toml()
     except tomllib.TOMLDecodeError: return ["./*"], []
     ws = data.get("tool", {}).get("uv", {}).get("workspace", {})
     members = ws.get("members") or ["./*"]
@@ -115,7 +120,7 @@ def _fastws_cfg(root: Path) -> dict:
     "The `[tool.fastws]` table from the workspace root pyproject.toml (empty when absent)."
     pyproj = root/"pyproject.toml"
     if not pyproj.exists(): return {}
-    return tomllib.loads(pyproj.read_text(encoding="utf-8")).get("tool", {}).get("fastws", {})
+    return pyproj.read_toml().get("tool", {}).get("fastws", {})
 
 def _matches_ws(name: str, pattern: str) -> bool:
     pattern = pattern.strip()
@@ -168,25 +173,27 @@ def _remove_from_repos_file(repos_path: Path, repo: str) -> bool:
     repos_path.write_text("\n".join(kept) + ("\n" if kept else ""))
     return True
 
-def _remove_from_pyproject(pyproject_path: Path, names: list[str]) -> list[str]:
+def _remove_from_pyproject(pyproject_path: Path, names: list[str], dirs: list[str] = None) -> list[str]:
     if not pyproject_path.exists(): return []
-    content = pyproject_path.read_text()
-    data = tomllib.loads(content)
-    sources = dict(data.get("tool", {}).get("uv", {}).get("sources", {}))
-    deps = list(data.get("project", {}).get("dependencies", []))
+    doc = tomlkit.parse(pyproject_path.read_text())
+    sources = doc.get("tool", {}).get("uv", {}).get("sources", {})
+    deps = list(doc.get("project", {}).get("dependencies", []))
+    ws = doc.get("tool", {}).get("uv", {}).get("workspace", {})
     targets = {_pkg_key(n) for n in names}
     removed = sorted({_pkg_key(s) for s in sources if _pkg_key(s) in targets} | {_pkg_key(dep_key(d)) for d in deps if _pkg_key(dep_key(d)) in targets})
-    if not removed: return []
-    sources = {k:v for k,v in sources.items() if _pkg_key(k) not in targets}
-    deps = [d for d in deps if _pkg_key(dep_key(d)) not in targets]
-    content = _replace_table(content, "tool.uv.sources", "\n".join(f"{k} = {_fmt_source(v)}" for k,v in sources.items()))
-    content = _replace_array(content, "project", "dependencies", deps)
-    pyproject_path.write_text(content)
+    drop_dirs = set(dirs or ())
+    cur_members = list(ws.get("members") or [])
+    new_members = [m for m in cur_members if m.removeprefix("./") not in drop_dirs]
+    if not removed and new_members == cur_members: return []
+    for k in [k for k in sources if _pkg_key(k) in targets]: del sources[k]
+    if removed: _toml_table(doc, "project")["dependencies"] = _toml_array([d for d in deps if _pkg_key(dep_key(d)) not in targets])
+    if new_members != cur_members: _toml_table(doc, "tool", "uv", "workspace")["members"] = _toml_array(new_members)
+    write_if_changed(pyproject_path, tomlkit.dumps(doc))
     return removed
 
 def _pyproject_name(path: Path) -> str|None:
     "`[project].name` as written, with any `{placeholder}` slots left in"
-    try: data = tomllib.loads(path.read_text())
+    try: data = path.read_toml()
     except tomllib.TOMLDecodeError:
         print(f"Skipping invalid TOML: {path}")
         return None
@@ -220,86 +227,24 @@ def _repo_extras(root: Path, entries) -> dict[str, set[str]]:
 
 def _valid_project_dir(d: Path) -> bool: return (d/"pyproject.toml").exists() and bool(_read_pyproject_name(d/"pyproject.toml"))
 
-def _non_python_project(d: Path) -> bool:
-    "A Rust or JS project without a Python layer is not a pending Python scaffold."
-    return not (d/"pyproject.toml").exists() and any((d/f).exists() for f in ("Cargo.toml", "package.json"))
-
-def _template_dir(d: Path) -> bool:
-    "A project template. Its `[project].name` still holds `{placeholder}` slots, so uv cannot parse it."
-    return (d/"pyproject.toml").exists() and _is_placeholder(_pyproject_name(d/"pyproject.toml"))
-
-def _pending_dirs(root: Path) -> list[str]:
-    "uv workspace dirs that are not Python projects yet; sync stops rather than let uv fail on them"
-    return [d.name for d in _ws_dirs(root) if not (d/"pyproject.toml").exists()]
-
-def _sync_ws_excludes(pyproject_path: Path, root: Path, tracked: set[str]) -> tuple[list[str], list[str]]:
-    """Regenerate `tool.uv.workspace.exclude` and return (added, removed).
-
-    Kept as-is: `[tool.fastws].exclude` entries (intent), globs, missing dirs, and tracked dirs
-    (repos.txt checkouts) that are still not valid Python projects. Auto-managed: entries for other
-    existing dirs are regenerated each sync, excluding dirs without a valid pyproject (tracked dirs
-    only when they are Cargo-only crates, npm-only packages, or templates with a `{placeholder}` name, since a tracked dir with none of those files is a pending member
-    awaiting scaffolding) and un-excluding dirs that gained one; deliberately excluding a real
-    project takes a `[tool.fastws]` entry."""
+def _sync_ws_members(pyproject_path: Path, root: Path) -> tuple[list[str], list[str]]:
+    "Regenerate explicit `tool.uv.workspace.members` from valid top-level Python projects, respecting `[tool.fastws].exclude`."
     if not pyproject_path.exists(): return [], []
-    content = pyproject_path.read_text()
-    data = tomllib.loads(content)
-    ws = data.get("tool", {}).get("uv", {}).get("workspace", {})
-    members = ws.get("members") or ["./*"]
-    cur = list(ws.get("exclude") or [])
-    intent = [e for e in data.get("tool", {}).get("fastws", {}).get("exclude", []) if isinstance(e, str)]
-    kept = [e for e in cur if e in intent or any(c in e for c in "*?[") or not (root/e).is_dir() or (e in tracked and not _valid_project_dir(root/e))]
-    kept += [e for e in intent if e not in kept]
-    auto = [d.name for d in _project_dirs(root, exclude=kept) if not d.name.startswith(".") and any(_matches_ws(d.name, m) for m in members)
-        and (d.name not in tracked or _non_python_project(d) or _template_dir(d)) and not _valid_project_dir(d)]
-    survivors = set(kept) | set(auto)
-    new = [e for e in cur if e in survivors] + [e for e in kept + auto if e not in cur]
-    if new == cur: return [], []
-    content = _replace_array(content, "tool.uv.workspace", "exclude", new)
-    tomllib.loads(content)  # never write an unparseable pyproject
-    pyproject_path.write_text(content)
-    return [e for e in new if e not in cur], [e for e in cur if e not in new]
-
-def _replace_array(content: str, table: str, key: str, values: list[str]) -> str:
-    block = f"{key} = [\n" + "".join(f'    {json.dumps(v)},\n' for v in values) + "]"
-    if not (span := _table_span(content, table)): return _replace_table(content, table, block)
-    start,end = span
-    section = content[start:end]
-    if m := re.search(rf"(?m)^{re.escape(key)}\s*=\s*\[", section):
-        arr_start = m.end()-1
-        arr_end = _find_array_end(section, arr_start)
-        section = section[:m.start()] + block + section[arr_end+1:]
-    else: section = section.rstrip() + "\n" + block + "\n"
-    return content[:start] + section + content[end:]
-
-def _table_span(content: str, name: str) -> tuple[int,int]|None:
-    m = re.search(rf"(?m)^[ \t]*\[{re.escape(name)}\][ \t]*(?:#[^\r\n]*)?\r?$", content)
-    if not m: return None
-    n = re.search(r"(?m)^[ \t]*\[", content[m.end():])
-    end = m.end()+n.start() if n else len(content)
-    return m.start(), end
-
-def _replace_table(content: str, name: str, body: str) -> str:
-    table = f"[{name}]\n{body.rstrip()}\n\n"
-    if not (span := _table_span(content, name)): return content.rstrip() + "\n\n" + table
-    start,end = span
-    return content[:start] + table + content[end:]
-
-def _find_array_end(content: str, start: int) -> int:
-    depth = 0
-    in_str = escaped = False
-    for i,ch in enumerate(content[start:], start):
-        if in_str:
-            if escaped: escaped = False
-            elif ch == "\\": escaped = True
-            elif ch == '"': in_str = False
-            continue
-        if ch == '"': in_str = True
-        elif ch == "[": depth += 1
-        elif ch == "]":
-            depth -= 1
-            if depth == 0: return i
-    raise ValueError("Unterminated TOML array")
+    doc = tomlkit.parse(pyproject_path.read_text())
+    ws = doc.get("tool", {}).get("uv", {}).get("workspace", {})
+    cur = list(ws.get("members") or [])
+    exclude = [e for e in doc.get("tool", {}).get("fastws", {}).get("exclude", []) if isinstance(e, str)]
+    kept = [m for m in cur if (any(c in m for c in "*?[") and m not in ("*", "./*")) or "/" in m.removeprefix("./")]
+    auto = [d.name for d in sorted(root.iterdir()) if d.is_dir() and not d.name.startswith((".", "_"))
+        and not any(_matches_ws(d.name, e) for e in exclude) and _valid_project_dir(d)]
+    new = kept + [d for d in auto if d not in kept]
+    stale_ex = not any(any(c in m for c in "*?[") for m in new) and "exclude" in ws
+    if new == cur and not stale_ex: return [], []
+    ws_tbl = _toml_table(doc, "tool", "uv", "workspace")
+    ws_tbl["members"] = _toml_array(new)
+    if stale_ex: del ws_tbl["exclude"]
+    write_if_changed(pyproject_path, tomlkit.dumps(doc))
+    return _entry_changes(cur, new)
 
 def _init_ws_pyproject(path: Path, python: str = f"{sys.version_info.major}.{sys.version_info.minor}") -> bool:
     if path.exists(): return False
@@ -312,7 +257,7 @@ requires-python = ">={major}.{minor},<{major}.{minor+1}"
 dependencies = []
 
 [tool.uv.workspace]
-members = ["./*"]
+members = []
 ''')
     return True
 
@@ -321,15 +266,17 @@ def _sync_ws_pyproject(pyproject_path: Path, template_path: Path, projects: list
     if not pyproject_path.exists():
         if template_path.exists(): shutil.copyfile(template_path, pyproject_path)
         else: _init_ws_pyproject(pyproject_path)
-    original = content = pyproject_path.read_text()
-    data = tomllib.loads(content)
-    sources = dict(data.get("tool", {}).get("uv", {}).get("sources", {}))
+    doc = tomlkit.parse(pyproject_path.read_text())
+    sources = doc.get("tool", {}).get("uv", {}).get("sources", {})
     source_keys = {_pkg_key(proj) for proj in sources}
     missing = [proj for proj in projects if _pkg_key(proj) not in source_keys]
     ext_missing = [(n,p) for n,p in (externals or []) if _pkg_key(n) not in source_keys]
-    for proj in missing: sources[proj] = {"workspace": True}
-    for n,p in ext_missing: sources[n] = {"path": p, "editable": True}
-    deps = list(data.get("project", {}).get("dependencies", []))
+    if missing or ext_missing:
+        src_tbl = _toml_table(doc, "tool", "uv", "sources")
+        for proj in missing: src_tbl[proj] = _toml_inline({"workspace": True})
+        for n,p in ext_missing: src_tbl[n] = _toml_inline({"path": p, "editable": True})
+    cur_deps = list(doc.get("project", {}).get("dependencies", []))
+    deps = list(cur_deps)
     dep_keys = {_pkg_key(dep_key(dep)) for dep in deps}
     for proj in projects + [n for n,_ in (externals or [])]:
         if _pkg_key(proj) in dep_keys: continue
@@ -341,26 +288,22 @@ def _sync_ws_pyproject(pyproject_path: Path, template_path: Path, projects: list
         if {canonicalize_name(e) for e in req.extras} == extras[key]: continue
         req.extras = extras[key]
         deps[i] = str(req)
-    if missing or ext_missing:
-        source_lines = "\n".join(f"{proj} = {_fmt_source(src)}" for proj,src in sources.items())
-        content = _replace_table(content, "tool.uv.sources", source_lines)
-    if deps != data.get("project", {}).get("dependencies", []): content = _replace_array(content, "project", "dependencies", deps)
-    if content != original: pyproject_path.write_text(content)
+    if deps != cur_deps: _toml_table(doc, "project")["dependencies"] = _toml_array(deps)
+    write_if_changed(pyproject_path, tomlkit.dumps(doc))
     return missing + [n for n,_ in ext_missing]
 
 def _sync_build_backend(pyproject_path: Path, projects: list[tuple]):
     "Regenerate uv's build-isolation and metadata-only config settings for projects using the fastws backend."
     from .build_backend import METADATA_ONLY
-    content = pyproject_path.read_text()
+    doc = tomlkit.parse(pyproject_path.read_text())
     packages = sorted({name for name,d in projects
-        if tomllib.loads((d/'pyproject.toml').read_text()).get('build-system', {}).get('build-backend') == 'fastws.build_backend'})
-    uv = tomllib.loads(content).get('tool', {}).get('uv', {})
-    cur_iso = uv.get('no-build-isolation-package', [])
-    cur_cfg = uv.get('config-settings-package', {})
+        if (d/'pyproject.toml').read_toml().get('build-system', {}).get('build-backend') == 'fastws.build_backend'})
+    uv = doc.get('tool', {}).get('uv', {})
+    cur_iso = list(uv.get('no-build-isolation-package', []))
+    cur_cfg = {k: dict(v) for k, v in uv.get('config-settings-package', {}).items() if isinstance(v, dict)}
     pkg_keys = {_pkg_key(p): p for p in packages}
     new_cfg = {}
     for pkg, opts in cur_cfg.items():
-        if not isinstance(opts, dict): continue
         merged = {k: v for k, v in opts.items() if k != METADATA_ONLY}
         if (key := _pkg_key(pkg)) in pkg_keys:
             merged[METADATA_ONLY] = '1'
@@ -368,25 +311,14 @@ def _sync_build_backend(pyproject_path: Path, projects: list[tuple]):
         elif merged: new_cfg[pkg] = merged
     for pkg in packages: new_cfg.setdefault(pkg, {METADATA_ONLY: '1'})
     if packages == cur_iso and new_cfg == cur_cfg: return
-    if packages != cur_iso: content = _replace_array(content, 'tool.uv', 'no-build-isolation-package', packages)
+    if packages != cur_iso: _toml_table(doc, 'tool', 'uv')['no-build-isolation-package'] = _toml_array(packages)
     if new_cfg != cur_cfg:
         if new_cfg:
-            lines = "\n".join(f"{_toml_key(pkg)} = {_fmt_source(new_cfg[pkg])}" for pkg in sorted(new_cfg))
-            content = _replace_table(content, 'tool.uv.config-settings-package', lines)
-        elif span := _table_span(content, 'tool.uv.config-settings-package'): content = content[:span[0]] + content[span[1]:]
-    tomllib.loads(content)
-    pyproject_path.write_text(content)
-
-def _editable_mapping(path: Path) -> dict[str,str]:
-    tree = ast.parse(path.read_text(), filename=str(path))
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(isinstance(o, ast.Name) and o.id == "MAPPING" for o in node.targets):
-            data = ast.literal_eval(node.value)
-            if isinstance(data, dict): return {str(k): str(v) for k,v in data.items()}
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "MAPPING":
-            data = ast.literal_eval(node.value)
-            if isinstance(data, dict): return {str(k): str(v) for k,v in data.items()}
-    return {}
+            tbl = tomlkit.table()
+            for pkg in sorted(new_cfg): tbl[pkg] = _toml_inline(new_cfg[pkg])
+            _toml_table(doc, 'tool', 'uv')['config-settings-package'] = tbl
+        elif 'config-settings-package' in doc.get('tool', {}).get('uv', {}): del doc['tool']['uv']['config-settings-package']
+    write_if_changed(pyproject_path, tomlkit.dumps(doc))
 
 def _site_packages(root: Path) -> Path|None:
     envs = []
@@ -403,19 +335,7 @@ def _write_pytest_pth(root: Path):
     if not site: return
     pth = site / '_fastws_pytest.pth'
     line = 'import os; os.environ.setdefault("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")\n'
-    if not pth.exists() or pth.read_text() != line: pth.write_text(line)
-
-def _write_pyright_config(root: Path):
-    site = _site_packages(root)
-    if not site:
-        print("No site-packages directory found for editable Pyright paths")
-        return
-    paths = sorted({str(Path(p).parent) for f in site.glob("__editable__*_finder.py") for p in _editable_mapping(f).values()})
-    cfg_path = root / 'pyrightconfig.json'
-    cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
-    cfg['extraPaths'] = paths
-    cfg_path.write_text(json.dumps(cfg, indent=2) + '\n')
-    for pth in site.glob('_pyright_editable_*.pth'): pth.unlink()
+    write_if_changed(pth, line)
 
 async def _clone_one(repo: str, d: Path) -> str|None:
     if d.exists(): return
@@ -509,8 +429,8 @@ def _setup_tools(root: Path, repos_file: str = "repos.txt", env: dict = None) ->
             if _sync_sccache_config(root):
                 actions.append("configured sccache for SCCACHE_R2")
                 if sccache := which("sccache"):
-                    subprocess.run([sccache, "--stop-server"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                if (lock := root/".cargo/rustc-lock").exists(): lock.touch()  # invalidate Cargo's cached .rustc_info.json
+                    subprocess.run([sccache, "--stop-server"], env=env | {"SCCACHE_CONF": str(_sccache_config_path(root))}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if (wrap := root/".cargo/rustc-wrapper").exists(): wrap.touch()  # invalidate Cargo's cached .rustc_info.json
             _sync_cargo_wrapper(root, env=env)
     if js_members:
         if not which("vp"):
@@ -567,63 +487,197 @@ def ws_setup(
     if actions: print("Setup completed: " + ", ".join(actions))
     else: print(f"Workspace setup up to date: {root}")
 
+def _ws_entries(workspace: str = "", repos_file: str = "repos.txt") -> tuple[Path, list[tuple[str, Path, set[str]]]]:
+    root = _ws_root(workspace, repos_file)
+    return root, _load_repo_entries(_resolve_path(root, repos_file), root)
+
+def _repo_label(d: Path, root: Path) -> str:
+    dr, rr = d.resolve(), root.resolve()
+    if dr == rr: return rr.name
+    try: return str(dr.relative_to(rr))
+    except ValueError: return str(d)
+
+def _count_lines(p: Path) -> int|None:
+    if p.is_symlink() or not p.is_file(): return None
+    try:
+        with p.open("rb") as f:
+            head = f.read(8192)
+            if b"\x00" in head: return None
+            data = head + f.read()
+    except OSError: return None
+    return len(data.splitlines())
+
+def _parse_numstat(raw: str) -> list[tuple[str, int|None, int|None]]:
+    res, parts, i = [], raw.split("\0"), 0
+    while i < len(parts):
+        if not parts[i]:
+            i += 1
+            continue
+        add_s, del_s, path = parts[i].split("\t", 2)
+        if not path and i + 2 < len(parts):
+            path = f"{parts[i+1]} -> {parts[i+2]}"
+            i += 3
+        else: i += 1
+        res.append((path, None if add_s == "-" else int(add_s), None if del_s == "-" else int(del_s)))
+    return res
+
+def _tracked_str(r: dict) -> str:
+    if not (n := len(r["tracked"])): return ""
+    s = f"{n} {'file' if n == 1 else 'files'}"
+    return f"{s}, +{r['t_add']:,}/-{r['t_del']:,}" if any(a is not None for _, a, _ in r["tracked"]) else s
+
+def _untracked_str(r: dict) -> str:
+    if not (n := len(r["untracked"])): return ""
+    u = f"{n} untracked"
+    return f"{u} (+{r['u_lines']:,})" if any(c is not None for _, c in r["untracked"]) else u
+
+async def _repo_status(d: Path, root: Path, branches: bool, detailed: bool, skip: tuple[str, ...] = ()):
+    if not (d/".git").exists(): return None
+    g = Git(d, sync=False)
+    label = _repo_label(d, root)
+    ex = skip if d.resolve() == root.resolve() else ()
+    unpushed = (await g.log("--branches", "--not", "--remotes", format="%h %s", mute_errors=True)
+        if branches else await g.log("@{upstream}..HEAD", "-1", format="%h %s", mute_errors=True)) or ""
+    if not detailed:
+        changes = (await (g.status("-s", "-u", mute_errors=True) if ex else g.status("-s", mute_errors=True))) or ""
+        if ex and changes:
+            changes = "\n".join(l for l in changes.splitlines() if not (l.startswith("?? ") and any(l[3:].strip('"').startswith(s) for s in ex)))
+        return (label, changes, unpushed) if (changes or unpushed) else None
+    diff_res = await g.diff("HEAD", "--numstat", "--no-ext-diff", "-z", mute_errors=True)
+    if diff_res is None: diff_res = await g.diff(EMPTY_TREE_SHA, "--numstat", "--no-ext-diff", "-z", mute_errors=True)
+    tracked = _parse_numstat(diff_res.stdout) if diff_res else []
+    un_res = await g.ls_files("--others", "--exclude-standard", "-z", mute_errors=True)
+    untracked = [(p, _count_lines(d/p)) for p in (un_res.stdout.split("\0") if un_res else [])
+                 if p and not (ex and any(p.startswith(s) for s in ex))]
+    if not (tracked or untracked or unpushed): return None
+    t_add = sum(a for _, a, _ in tracked if a is not None)
+    t_del = sum(dl for _, _, dl in tracked if dl is not None)
+    u_lines = sum(n for _, n in untracked if n is not None)
+    return dict(label=label, tracked=tracked, untracked=untracked, unpushed=unpushed,
+                t_add=t_add, t_del=t_del, u_lines=u_lines, total=t_add + t_del + u_lines)
+
+def _top_dir(p: str) -> str:
+    p = p.split(" -> ")[-1]
+    return f"{p.split('/', 1)[0]}/" if "/" in p else "."
+
+def _repo_hdr(r: dict) -> str:
+    parts = [s for s in (_tracked_str(r), _untracked_str(r)) if s]
+    return f"\n=== {r['label']}" + (f" ({', '.join(parts)})" if parts else "") + " ==="
+
+def _dir_groups(r: dict) -> list[dict]:
+    groups = {}
+    def slot(k): return groups.setdefault(k, dict(label=k, tracked=[], untracked=[], unpushed="", t_add=0, t_del=0, u_lines=0))
+    for p, a, dl in r["tracked"]:
+        g = slot(_top_dir(p))
+        g["tracked"].append((p, a, dl))
+        if a is not None: g["t_add"] += a
+        if dl is not None: g["t_del"] += dl
+    for p, n in r["untracked"]:
+        g = slot(_top_dir(p))
+        g["untracked"].append((p, n))
+        if n is not None: g["u_lines"] += n
+    for g in groups.values(): g["total"] = g["t_add"] + g["t_del"] + g["u_lines"]
+    return sorted(groups.values(), key=lambda g: (-g["total"], -(len(g["tracked"]) + len(g["untracked"])), g["label"].casefold()))
+
+def _print_table(rows: list[dict], branches: bool = False, indent: str = ""):
+    if not rows: return
+    w_lbl = max(len(r["label"]) for r in rows)
+    t_strs = [_tracked_str(r) for r in rows]
+    u_strs = [_untracked_str(r) for r in rows]
+    p_strs = [(f"{len(r['unpushed'].splitlines())} unpushed" if branches else "unpushed") if r["unpushed"] else "" for r in rows]
+    w_t, w_u = max(map(len, t_strs)), max(map(len, u_strs))
+    for r, t, u, p in zip(rows, t_strs, u_strs, p_strs):
+        cols = [f"{r['label']:<{w_lbl}}"]
+        if w_t: cols.append(f"{t:<{w_t}}")
+        if w_u: cols.append(f"{u:<{w_u}}")
+        if p: cols.append(p)
+        print(indent + "  ".join(cols).rstrip())
+
+def _print_dirs(rows: list[dict], branches: bool):
+    for r in rows:
+        print(_repo_hdr(r))
+        _print_table(_dir_groups(r), indent="  ")
+        if r["unpushed"]: print(r["unpushed"] if branches else "unpushed commits")
+
+def _print_stat(rows: list[dict], branches: bool):
+    for r in rows:
+        print(_repo_hdr(r))
+        tracked = sorted(r["tracked"], key=lambda x: (x[1] is None, -((x[1] or 0) + (x[2] or 0)), x[0]))
+        untracked = sorted(r["untracked"], key=lambda x: (x[1] is None, -(x[1] or 0), x[0]))
+        lines = [(("-" if a is None else f"+{a:,}/-{dl:,}"), p) for p, a, dl in tracked]
+        lines += [(("?? -" if n is None else f"?? +{n:,}"), p) for p, n in untracked]
+        if lines:
+            w = max(len(s) for s, _ in lines)
+            for s, p in lines: print(f"  {s:>{w}}  {p}")
+        if r["unpushed"]: print(r["unpushed"] if branches else "unpushed commits")
+
+async def _branch_line(d: Path, root: Path, expected: str) -> str:
+    label = _repo_label(d, root)
+    if not d.exists(): return f"⚠️  {label}: directory not found"
+    if not (d/".git").exists(): return f"⚠️  {label}: not a git repo"
+    branch = (await Git(d, sync=False).branch(show_current=True, mute_errors=True) or "").strip()
+    return f"✓ {label}: OK (on {expected})" if branch == expected else f"⚠️  {label}: WARNING (on {branch})"
+
 @call_parse
 async def ws_clone(
     repos_file: str = "repos.txt",  # File containing repo list (one per line: owner/repo, plus an optional checkout location)
     workers: int = 16,  # Number of parallel workers
+    workspace: str = "",  # Workspace root; defaults to active venv parent when available
 ):
     "Clone missing repos from the shared and local repo lists."
-    entries = _load_repo_entries(repos_file, Path("."))
+    _, entries = _ws_entries(workspace, repos_file)
     await _clone_repos(entries, workers)
 
 @call_parse
 async def ws_pull(
     repos_file: str = "repos.txt",  # File containing repo list
     workers: int = 64,  # Number of parallel workers
+    workspace: str = "",  # Workspace root; defaults to active venv parent when available
 ):
     "Pull updates for repos whose GitHub origin has moved (all repos when that can't be checked)."
-    dirs = [d for _,d,_ in _load_repo_entries(repos_file, Path("."))]
+    _, entries = _ws_entries(workspace, repos_file)
+    dirs = [d for _, d, _ in entries]
     try: dirs = await _changed_dirs(dirs)
     except Exception: pass
     await _pull(dirs, workers)
 
 @call_parse
-def ws_status(
+async def ws_status(
     repos_file: str = "repos.txt",  # File containing repo list
     branches: bool = False,  # Show unpushed commit details
+    stat: bool = False,  # Show per-file line counts, including untracked files
+    summary: bool = False,  # Show one-line-per-repo summary sorted by changed lines
+    dirs: bool = False,  # Show line counts grouped by top-level folder
+    workspace: str = "",  # Workspace root; defaults to active venv parent when available
 ):
     "Show uncommitted changes and optionally unpushed commit details across repos."
-    for repo,d,_ in _load_repo_entries(repos_file, Path(".")):
-        if not d.exists(): continue
-        g = Git(d)
-        if not g.exists: continue
-        changes = g.status('-s') or ""
-        unpushed = ""
-        try:
-            if branches: unpushed = g.log('--branches', '--not', '--remotes', format='%h %s') or ""
-            elif (branch := g.branch(show_current=True).strip()) in ('main', 'master'): unpushed = g.log('@{upstream}..HEAD', '-1', format='%h %s') or ""
-        except Exception: pass
-        if changes or unpushed:
-            print(f"\n=== {d} ===")
+    root, entries = _ws_entries(workspace, repos_file)
+    rr = root.resolve()
+    member_dirs = [d for _, d, _ in entries if d.resolve() != rr]
+    skip = tuple(d.resolve().relative_to(rr).as_posix() + "/" for d in member_dirs if d.resolve().is_relative_to(rr))
+    repo_dirs = ([root] if (root/".git").exists() else []) + member_dirs
+    detailed = stat or summary or dirs
+    res = [r for r in await parallel_async(_repo_status, repo_dirs, root, branches, detailed, skip, n_workers=64) if r]
+    if not detailed:
+        for label, changes, unpushed in res:
+            print(f"\n=== {label} ===")
             if changes: print(changes)
             if unpushed: print(unpushed if branches else "unpushed commits")
+        return
+    res.sort(key=lambda r: (-r["total"], -(len(r["tracked"]) + len(r["untracked"])), r["label"].casefold()))
+    if summary: _print_table(res, branches)
+    if dirs: _print_dirs(res, branches)
+    if stat: _print_stat(res, branches)
 
 @call_parse
-def ws_branches(
+async def ws_branches(
     repos_file: str = "repos.txt",  # File containing repo list
     expected: str = "main",  # Expected branch name
+    workspace: str = "",  # Workspace root; defaults to active venv parent when available
 ):
     "Check if all repos are on the expected branch."
-    for repo,d,_ in _load_repo_entries(repos_file, Path(".")):
-        if not Path(d).exists():
-            print(f"⚠️  {d}: directory not found")
-            continue
-        g = Git(d)
-        if not g.exists:
-            print(f"⚠️  {d}: not a git repo")
-            continue
-        branch = g.branch(show_current=True).strip()
-        print(f"✓ {d}: OK (on {expected})" if branch == expected else f"⚠️  {d}: WARNING (on {branch})")
+    root, entries = _ws_entries(workspace, repos_file)
+    for line in await parallel_async(_branch_line, [d for _, d, _ in entries], root, expected, n_workers=64): print(line)
 
 _BUILD_SKIP_DIRS = {".git", "__pycache__", ".venv", "node_modules", "dist", "build", "target", ".ipynb_checkpoints", ".pytest_cache", ".mypy_cache"}
 
@@ -637,12 +691,10 @@ def _src_mtime(d: Path) -> float:
             except OSError: pass
     return newest
 
-def _dist_name(name: str) -> str: return re.sub(r"[-_.]+", "_", name).casefold()
-
 def _sdists_by_pkg(out: Path) -> dict[str, list[Path]]:
     "Existing sdists in `out`, grouped by normalized package name"
     res = {}
-    for p in out.glob("*.tar.gz"): res.setdefault(_dist_name(p.name.removesuffix(".tar.gz").rsplit("-", 1)[0]), []).append(p)
+    for p in out.glob("*.tar.gz"): res.setdefault(_pkg_key(p.name.removesuffix(".tar.gz").rsplit("-", 1)[0]), []).append(p)
     return res
 
 def _npm_dists_by_pkg(out: Path) -> dict[str, list[Path]]:
@@ -678,14 +730,14 @@ def _build_selection(root: Path, repos_file: str, project: str = None):
     wasm_pkgs = _wasm_packages(root, repos_file)
     packages, js_graph = _js_graph(_js_dirs(root, repos_file), wasm_pkgs)
     graph = {d: set(deps) for d,deps in js_graph.items()}
-    names = {_dist_name(n): d for n,d in py}
+    names = {_pkg_key(n): d for n,d in py}
     for name, d in py:
-        data = tomllib.loads((d/'pyproject.toml').read_text())
+        data = (d/'pyproject.toml').read_toml()
         deps = data.get('project', {}).get('dependencies', []) + data.get('build-system', {}).get('requires', [])
-        graph.setdefault(d, set()).update(names[key] for dep in deps if (key := _dist_name(dep_key(dep))) in names)
+        graph.setdefault(d, set()).update(names[key] for dep in deps if (key := _pkg_key(dep_key(dep))) in names)
         graph[d].update(j for j in _js_package_specs(d) if j in packages)
     if project is None: return py, packages, js_graph
-    matches = {d for n,d in py if _dist_name(n) == _dist_name(project)} | {d for d,p in packages.items() if p.get('name') == project}
+    matches = {d for n,d in py if _pkg_key(n) == _pkg_key(project)} | {d for d,p in packages.items() if p.get('name') == project}
     if not matches: raise SystemExit(f'No workspace project named {project}')
     if len(matches) > 1: raise SystemExit(f'Ambiguous workspace project {project}: {", ".join(map(str, sorted(matches)))}')
     dirs = _dependency_dirs(matches.pop(), graph)
@@ -706,10 +758,11 @@ def cargo_develop(
     command: str = 'develop', # Subcommand name supplied by Cargo
     path: str = '.', # Rust/Python project directory
     profile: str = None, # Cargo profile; default: tool.fastws.dev-profile, or release
+    local: bool = False, # Install extension in-tree without modifying the active venv
 ):
     r"Build and install a mixed Rust/Python project's extension and opted-in binaries."
     from .cargo import develop
-    with _cli_errors(): develop(Path(path).resolve(), profile=profile)
+    with _cli_errors(): develop(Path(path).resolve(), profile=profile, local=local)
 
 @call_parse(pos=['command'])
 def cargo_stage(
@@ -728,31 +781,6 @@ def cargo_stage(
     with _cli_errors():
         for dest in stage_binaries(Path(path).resolve(), profile or None, target or None, features,
             all_features, no_default_features, zig=zig, manylinux=manylinux or None): print(f'Staged {dest}')
-
-def _newest(paths):
-    "Newest file mtime among `paths`, walking each directory as `_src_mtime` does"
-    return max((_src_mtime(p) if p.is_dir() else p.stat().st_mtime) for p in paths if p.exists())
-
-@call_parse(pos=['command'])
-def cargo_wait(
-    command: str = 'wait', # Subcommand name supplied by Cargo
-    path: str = '.', # Cargo workspace directory
-    patience: int = 1800, # Seconds to wait before giving up
-):
-    r"Wait until a Cargo workspace compiles, checking again after each edit to its local packages' sources."
-    from .cargo import check, sources
-    root, start = Path(path).resolve(), time.monotonic()
-    with _cli_errors(): srcs = sources(root)
-    while (res := check(root)).returncode:
-        if time.monotonic() - start > patience: raise SystemExit(f'{res.text}gave up after {patience} s')
-        print(next((str(d) for d in res.diagnostics if d.level == 'error'), res.text.strip() or 'cargo check failed'), file=sys.stderr)
-        before = _newest(srcs)
-        while (now := _newest(srcs)) == before and time.monotonic() - start < patience: time.sleep(1)
-        while True:
-            time.sleep(2)
-            if (later := _newest(srcs)) == now: break
-            now = later
-    print('compiles')
 
 @call_parse
 def ws_build(
@@ -804,7 +832,7 @@ def ws_build(
         mtimes = {d: _dir_mtime(d) for d in set(packages) | set(wasm_dists) | {d for _,d in py}}
         lock_mtime = lock.stat().st_mtime if lock.exists() else 0
         for d in js_closure: mtimes[d] = max(mtimes[d], lock_mtime)
-        return [(kind, n, d) for kind,n,d in artifacts if force or not (cur := existing.get((kind, _dist_name(n) if kind == 'sdist' else n)))
+        return [(kind, n, d) for kind,n,d in artifacts if force or not (cur := existing.get((kind, _pkg_key(n) if kind == 'sdist' else n)))
             or max(mtimes[p] for p in js_closure.get(d, {d})) > max(p.stat().st_mtime for p in cur)]
     todo = stale()
     if todo:
@@ -837,7 +865,7 @@ def ws_build(
                 print(f"⚠️  {name}: build failed\n{out_txt}", file=sys.stderr)
                 continue
             built += 1
-            for p in existing.get((kind, _dist_name(name) if kind == 'sdist' else name), []):
+            for p in existing.get((kind, _pkg_key(name) if kind == 'sdist' else name), []):
                 if p != dest: p.unlink()
             print(f"✓ {name}", file=sys.stderr)
     print(f"{built} built, {len(artifacts)-len(todo)} up to date" + (f", {failed} failed" if failed else ""), file=sys.stderr)
@@ -859,11 +887,11 @@ def _crate_dirs(root: Path) -> list[Path]:
 
 def _crate_manifests(d: Path):
     "(parsed `Cargo.toml`, dir) for the crate or workspace at `d` and each of its cargo workspace members"
-    try: data = tomllib.loads((d/"Cargo.toml").read_text())
+    try: data = (d/"Cargo.toml").read_toml()
     except tomllib.TOMLDecodeError: return
     yield data, d
     for m in _project_dirs(d, "Cargo.toml", data.get("workspace", {}).get("members", [])):
-        try: sub = tomllib.loads((m/"Cargo.toml").read_text())
+        try: sub = (m/"Cargo.toml").read_toml()
         except tomllib.TOMLDecodeError: continue
         yield sub, m
 
@@ -886,7 +914,7 @@ def _git_dep_tables(root: Path, crates: dict[str, Path]) -> dict[str, dict[str, 
     "Git URL -> {package: local dir} for members' git deps that name a local crate"
     res = {}
     for d in _crate_dirs(root):
-        try: data = tomllib.loads((d/"Cargo.toml").read_text())
+        try: data = (d/"Cargo.toml").read_toml()
         except tomllib.TOMLDecodeError: continue
         for deps in _cargo_dep_tables(data):
             for name, spec in deps.items():
@@ -894,23 +922,6 @@ def _git_dep_tables(root: Path, crates: dict[str, Path]) -> dict[str, dict[str, 
                 pkg = spec.get("package", name)
                 if path := crates.get(pkg): res.setdefault(url, {})[pkg] = path
     return res
-
-def _strip_patch_tables(content: str) -> str:
-    "Remove every top-level `[patch.*]` table from TOML `content`"
-    while m := re.search(r"(?m)^\[patch[.\"]", content):
-        nl = content.find("\n", m.start())
-        if nl == -1: return content[:m.start()]
-        nxt = re.search(r"(?m)^\[", content[nl+1:])
-        end = nl+1+nxt.start() if nxt else len(content)
-        content = content[:m.start()] + content[end:]
-    return content
-
-def _patch_text(tables: dict) -> str:
-    "TOML `[patch.*]` tables for `tables`, which maps each source URL to its crates' source specs"
-    return "\n".join(
-        (f"[patch.{url}]" if url == "crates-io" else f'[patch."{url}"]') + "\n"
-        + "".join(f"{name} = {_fmt_source(spec)}\n" for name, spec in sorted(entries.items()))
-        for url, entries in tables.items() if entries)
 
 def _entry_changes(current, new):
     "Added and removed keys, in the order supplied."
@@ -938,18 +949,10 @@ def _sync_cargo_patches(root: Path, root_dir=False) -> tuple[list[str], list[str
     desired = {"crates-io": {name: str(d) for name, d in crates.items() if name in required}}
     for url, entries in _git_dep_tables(root, crates).items(): desired[url] = {name: str(d) for name, d in entries.items()}
     config = root/".cargo"/"config.toml"
-    original = content = config.read_text() if config.exists() else ""
-    data = tomllib.loads(content) if content else {}
-    old = data.get("patch", {})
-    if root_dir or 'root-dir' in data.get('unstable', {}):
-        span = _table_span(content, 'unstable')
-        body = content[span[0]:span[1]].partition('\n')[2] if span else ''
-        body = re.sub(r'(?m)^[ \t]*root-dir[ \t]*=.*(?:\n|$)', '', body)
-        content = _replace_table(content, 'unstable', f'root-dir = {json.dumps(str(root))}\n{body}')
-    if "quiet" not in data.get("term", {}):
-        if match := re.search(r"(?m)^\[term\][^\n]*(?:\n|$)", content):
-            content = content[:match.end()].rstrip("\n") + "\nquiet = true\n" + content[match.end():]
-        else: content = _replace_table(content, "term", "quiet = true").lstrip()
+    doc = tomlkit.parse(config.read_text()) if config.exists() else tomlkit.document()
+    old = {u: dict(e) for u, e in doc.get("patch", {}).items() if isinstance(e, dict)}
+    if root_dir or 'root-dir' in doc.get('unstable', {}): _toml_table(doc, 'unstable')['root-dir'] = str(root)
+    if "quiet" not in doc.get("term", {}): _toml_table(doc, "term")["quiet"] = True
     def inside(spec):
         if not isinstance(spec, dict) or not (p := spec.get("path")): return False
         p = Path(p).expanduser()
@@ -960,12 +963,17 @@ def _sync_cargo_patches(root: Path, root_dir=False) -> tuple[list[str], list[str
     for url, entries in desired.items():
         cur = tables.setdefault(url, {})
         for name, path in entries.items(): cur.setdefault(name, {"path": path})
-    body = _patch_text(tables)
-    new = (_strip_patch_tables(content).rstrip() + "\n\n" + body).lstrip() + "\n" if body else _strip_patch_tables(content)
-    if new == original: return [], []
-    tomllib.loads(new)  # never write an unparseable config
+    tables = {u: e for u, e in tables.items() if e}
+    if tables:
+        patch = tomlkit.table(is_super_table=True)
+        for url, entries in tables.items():
+            t = tomlkit.table()
+            for name, spec in sorted(entries.items()): t[name] = _toml_inline(spec) if isinstance(spec, dict) else spec
+            patch[url] = t
+        doc["patch"] = patch
+    elif "patch" in doc: del doc["patch"]
     config.parent.mkdir(exist_ok=True)
-    config.write_text(new)
+    if not write_if_changed(config, tomlkit.dumps(doc)): return [], []
     before = {n for entries in old.values() for n in entries}
     after = {n for entries in tables.values() for n in entries}
     added, removed = _entry_changes(before, after)
@@ -973,17 +981,9 @@ def _sync_cargo_patches(root: Path, root_dir=False) -> tuple[list[str], list[str
 
 _SCCACHE_AWS_PROFILE = "r2-sccache"
 
-def _sccache_config_path() -> Path:
-    if conf := os.environ.get("SCCACHE_CONF"): return Path(conf).expanduser()
-    if sys.platform == "darwin": return Path.home()/"Library/Application Support/Mozilla.sccache/config"
-    if os.name == "nt": return Path(os.environ.get("APPDATA", Path.home()/"AppData/Roaming"))/"Mozilla/sccache/config/config"
-    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home()/".config"))/"sccache/config"
+def _sccache_config_path(root: Path) -> Path: return root/".cargo"/"sccache.toml"
 
-def _sccache_disk_dir() -> Path:
-    if d := os.environ.get("SCCACHE_DIR"): return Path(d).expanduser()
-    if sys.platform == "darwin": return Path.home()/"Library/Caches/Mozilla.sccache"
-    if os.name == "nt": return Path(os.environ.get("LOCALAPPDATA", Path.home()/"AppData/Local"))/"Mozilla/sccache"
-    return Path(os.environ.get("XDG_CACHE_HOME", Path.home()/".cache"))/"sccache"
+def _sccache_disk_dir() -> Path: return Path(d).expanduser() if (d := os.environ.get("SCCACHE_DIR")) else xdg_cache_home()/"sccache"
 
 def _aws_creds_path() -> Path: return Path(os.environ.get("AWS_SHARED_CREDENTIALS_FILE", Path.home()/".aws/credentials")).expanduser()
 
@@ -1025,50 +1025,40 @@ def _sync_aws_profile(access_key: str, secret_key: str, profile: str = _SCCACHE_
     if os.name != "nt": path.chmod(0o600)
     return True
 
-def _set_top_array(content: str, key: str, values: list[str]) -> str:
-    "Set or replace a top-level TOML array `key` before the first `[table]` header."
-    line = f"{key} = {_fmt_toml_val(values)}"
-    m_tbl = re.search(r"(?m)^[ \t]*\[", content)
-    preamble, rest = (content[:m_tbl.start()], content[m_tbl.start():]) if m_tbl else (content, "")
-    if m := re.search(rf"(?m)^{re.escape(key)}\s*=\s*\[", preamble):
-        arr_end = _find_array_end(preamble, m.end()-1)
-        preamble = preamble[:m.start()] + line + preamble[arr_end+1:]
-    else: preamble = (preamble.rstrip() + "\n" + line + "\n\n").lstrip("\n")
-    return preamble + rest
-
-def _sccache_uses_s3() -> bool:
-    path = _sccache_config_path()
+def _sccache_uses_s3(root: Path) -> bool:
+    path = _sccache_config_path(root)
     if not path.exists(): return False
-    try: return "s3" in tomllib.loads(path.read_text()).get("cache", {})
+    try: return "s3" in path.read_toml().get("cache", {})
     except tomllib.TOMLDecodeError: return False
 
 def _render_sccache_config(root: Path, spec: dict, content: str) -> str:
     "Return sccache TOML config with `root` in `basedirs`, multilevel `disk`+`s3`, and `[cache.s3]` from `spec`."
-    data = tomllib.loads(content) if content else {}
-    basedirs = list(data.get("basedirs", []))
+    doc = tomlkit.parse(content) if content else tomlkit.document()
+    basedirs = list(doc.get("basedirs", []))
     ws_str = str(root.resolve())
     if ws_str not in basedirs: basedirs.append(ws_str)
-    content = _set_top_array(content, "basedirs", basedirs)
-    if "multilevel" not in data.get("cache", {}):
-        content = _replace_table(content, "cache.multilevel", 'chain = ["disk", "s3"]\nwrite_error_policy = "l0"')
-    if "disk" not in data.get("cache", {}):
-        content = _replace_table(content, "cache.disk", f'dir = {json.dumps(str(_sccache_disk_dir()))}\nsize = 10737418240')
-    s3 = dict(data.get("cache", {}).get("s3", {}))
-    s3 |= dict(bucket=spec["bucket"], endpoint=spec["endpoint"], region="auto", use_ssl=spec["use_ssl"])
+    doc["basedirs"] = basedirs
+    if "multilevel" not in doc.get("cache", {}):
+        ml = _toml_table(doc, "cache", "multilevel")
+        ml["chain"], ml["write_error_policy"] = ["disk", "s3"], "l0"
+    if "disk" not in doc.get("cache", {}):
+        dk = _toml_table(doc, "cache", "disk")
+        dk["dir"], dk["size"] = str(_sccache_disk_dir()), 10737418240
+    s3 = _toml_table(doc, "cache", "s3")
+    for k, v in dict(bucket=spec["bucket"], endpoint=spec["endpoint"], region="auto", use_ssl=spec["use_ssl"]).items(): s3[k] = v
     if spec["key_prefix"]: s3["key_prefix"] = spec["key_prefix"]
-    else: s3.pop("key_prefix", None)
+    elif "key_prefix" in s3: del s3["key_prefix"]
     if spec["rw_mode"]: s3["rw_mode"] = spec["rw_mode"]
     elif not spec["access_key"]: s3["rw_mode"] = "READ_ONLY"
     s3["no_credentials"] = not spec["access_key"]
-    content = _replace_table(content, "cache.s3", "\n".join(f"{_toml_key(k)} = {_fmt_toml_val(v)}" for k, v in s3.items()))
-    return content.strip() + "\n"
+    return tomlkit.dumps(doc).strip() + "\n"
 
 def _sccache_r2_needs_setup(root: Path) -> bool:
     url = os.environ.get("SCCACHE_R2", "").strip()
     if not url: return False
     try: spec = _parse_sccache_r2(url)
     except SystemExit: return True
-    cfg_path = _sccache_config_path()
+    cfg_path = _sccache_config_path(root)
     if not cfg_path.exists(): return True
     try:
         original = cfg_path.read_text()
@@ -1082,62 +1072,51 @@ def _sync_sccache_config(root: Path) -> bool:
     if not url: return False
     spec = _parse_sccache_r2(url)
     changed = bool(spec["access_key"]) and _sync_aws_profile(spec["access_key"], spec["secret_key"])
-    cfg_path = _sccache_config_path()
+    cfg_path = _sccache_config_path(root)
     original = cfg_path.read_text() if cfg_path.exists() else ""
     new = _render_sccache_config(root, spec, original)
-    if new != original:
-        tomllib.loads(new)
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        cfg_path.write_text(new)
-        changed = True
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    if write_if_changed(cfg_path, new): changed = True
     return changed
 
-# The rustc wrapper that `_sync_cargo_wrapper` writes. It imports only `fastws.timelock`, by its file, so that each rustc call pays for little more than the interpreter's start.
-_RUSTC_LOCK = r"""#!{python} -IS
-# Written by ws-sync. Cargo runs each rustc call through this script, which holds the machine's timing lock shared until rustc ends (`fastws.timelock`){via}.
-import os, sys
-sys.path.insert(0, {dir!r})
-from timelock import exec_shared
-INNER = {inner!r}  # The wrapper that each rustc call runs through inside the lock, kept by later syncs; None: rustc alone
-PROFILE = {profile!r}  # AWS profile for sccache R2 access when configured by ws-setup; None: leave AWS env alone
-if PROFILE:
-    os.environ["AWS_PROFILE"] = PROFILE
-    for _k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"): os.environ.pop(_k, None)
-exec_shared([INNER, *sys.argv[1:]] if INNER else sys.argv[1:])
-"""
-
 def _sync_cargo_wrapper(root: Path, env: dict = None):
-    "Point the generated Cargo config's `rustc-wrapper` at `.cargo/rustc-lock`, written here, which runs each rustc call holding the machine's timing lock shared (`fastws.timelock`). Inside the lock it runs the wrapper that the config named before, where that's another tool's, or else sccache where it's installed. On Windows, where the lock does nothing, the config keeps another tool's wrapper, or else names sccache."
-    config, script = root/".cargo"/"config.toml", root/".cargo"/"rustc-lock"
-    content = config.read_text() if config.exists() else ""
-    current = (tomllib.loads(content) if content else {}).get("build", {}).get("rustc-wrapper")
+    "Configure Cargo's `rustc-wrapper` for `sccache` (with workspace `SCCACHE_CONF`, R2 profile, and optional Linux `flock` timing lock)."
+    config, script, legacy = root/".cargo"/"config.toml", root/".cargo"/"rustc-wrapper", root/".cargo"/"rustc-lock"
+    doc = tomlkit.parse(config.read_text()) if config.exists() else tomlkit.document()
+    current = doc.get("build", {}).get("rustc-wrapper")
     path_env = (env or os.environ).get("PATH")
     if not (sccache := shutil.which("sccache", path=path_env)):
         print("⚠️  sccache not found; Rust builds won't use compiler caching. Run ws-setup to install it.")
     elif _sccache_r2_needs_setup(root):
         print("⚠️  SCCACHE_R2 is set, but sccache is not configured for it yet. Run ws-setup to configure it.")
-    recorded = script.exists() and current == str(script) and re.search(r"(?m)^INNER = (.+?)  #", script.read_text())
-    previous = ast.literal_eval(recorded[1]) if recorded else current
-    inner = previous if previous not in (None, str(script)) else sccache
-    is_sccache = bool(inner) and Path(inner).stem == "sccache"
-    profile = _SCCACHE_AWS_PROFILE if (is_sccache and _sccache_uses_s3() and _has_aws_profile()) else None
-    if os.name == "nt": wrapper = inner
+    if current and current not in (str(script), str(legacy)): return
+    if legacy.exists(): legacy.unlink()
+    if not sccache:
+        if current in (str(script), str(legacy)):
+            del doc["build"]["rustc-wrapper"]
+            write_if_changed(config, tomlkit.dumps(doc))
+        return
+    conf = _sccache_config_path(root)
+    use_conf, use_profile = conf.exists(), _sccache_uses_s3(root) and _has_aws_profile()
+    use_lock = bool(_fastws_cfg(root).get("timing-lock")) and bool(shutil.which("flock", path=path_env))
+    if os.name == "nt" or not (use_conf or use_profile or use_lock):
+        wrapper = sccache
+        if script.exists(): script.unlink()
     else:
+        lines = ["#!/bin/sh"]
+        if use_profile:
+            lines += ["unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN", f"export AWS_PROFILE={_SCCACHE_AWS_PROFILE}"]
+        if use_conf: lines.append(f"export SCCACHE_CONF={shlex.quote(str(conf))}")
+        if use_lock:
+            lines += ["flock -s /tmp/aai-ws-timing.gate true", f'exec flock -s /tmp/aai-ws-timing.lock {shlex.quote(sccache)} "$@"']
+        else: lines.append(f'exec {shlex.quote(sccache)} "$@"')
         script.parent.mkdir(exist_ok=True)
-        rendered = _RUSTC_LOCK.format(python=sys.executable, dir=str(Path(__file__).parent),
-            via=f", through {Path(inner).name}" if inner else "", inner=inner, profile=profile)
-        if not script.exists() or script.read_text() != rendered:
-            script.write_text(rendered)
-            script.chmod(0o755)
+        if write_if_changed(script, "\n".join(lines) + "\n"): script.chmod(0o755)
         wrapper = str(script)
-    if not wrapper or current == wrapper: return
-    content = re.sub(r"(?m)^rustc-wrapper = .*\n", "", content)
-    line = f'rustc-wrapper = {json.dumps(wrapper)}\n'
-    if match := re.search(r"(?m)^\[build\][^\n]*\n", content): new = content[:match.end()] + line + content[match.end():]
-    else: new = content.rstrip() + ("\n\n" if content.strip() else "") + "[build]\n" + line
-    tomllib.loads(new)
+    if current == wrapper: return
+    _toml_table(doc, "build")["rustc-wrapper"] = wrapper
     config.parent.mkdir(exist_ok=True)
-    config.write_text(new)
+    write_if_changed(config, tomlkit.dumps(doc))
 
 def _cargo_dep_tables(data, every=False):
     "A manifest's dependency and build-dependency tables, top-level and per target; with `every`, its dev-dependency tables and `[workspace.dependencies]` too"
@@ -1188,7 +1167,7 @@ def _rel_ws_path(root: Path, d: Path) -> str: return Path(os.path.relpath(d.reso
 
 def _maturin_cfg(d: Path) -> dict:
     p = d/'pyproject.toml'
-    return tomllib.loads(p.read_text()).get('tool', {}).get('maturin', {}) if p.exists() else {}
+    return p.read_toml().get('tool', {}).get('maturin', {}) if p.exists() else {}
 
 def _is_maturin_native(d: Path) -> bool:
     cfg = _maturin_cfg(d)
@@ -1414,9 +1393,9 @@ async def ws_sync(
         await _pull(dirs, workers=workers)
     
         if not pyproject_path.exists(): _sync_ws_pyproject(pyproject_path, template_path, [])
-        added_ex, removed_ex = _sync_ws_excludes(pyproject_path, root, {d.name for _,d,_ in entries if d.resolve().parent == root.resolve()})
-        if added_ex: print(f"Auto-excluded from the workspace: {', '.join(added_ex)}")
-        if removed_ex: print(f"No longer excluded from the workspace: {', '.join(removed_ex)}")
+        added_m, removed_m = _sync_ws_members(pyproject_path, root)
+        if added_m: print(f"Workspace members added: {', '.join(added_m)}")
+        if removed_m: print(f"Workspace members removed: {', '.join(removed_m)}")
     
         missing_projects = _sync_ws_pyproject(pyproject_path, template_path, _ws_projects(root), _external_projects(root, ext_dirs),
             _repo_extras(root, entries))
@@ -1439,9 +1418,6 @@ async def ws_sync(
             if added_j: print(f"JS workspace packages added: {', '.join(added_j)}")
             if removed_j: print(f"JS workspace packages removed: {', '.join(removed_j)}")
 
-        if bad := _pending_dirs(root):
-            print(f"⚠️  Skipping uv sync, not Python projects yet (scaffold with e.g. nbdev-new or ship-new, or remove): {', '.join(bad)}")
-            return
         up = upgrade or _should_upgrade(root)
         cargo_up = upgrade or _should_upgrade(root, max_age=7*86400, name="fastws-cargo-upgraded")
         if cargo_up:
@@ -1575,7 +1551,7 @@ def ws_remove(
         targets[d] = repo, name or d.name
     for d,(repo,name) in targets.items():
         _remove_from_repos_file(local_path, repo)
-        _remove_from_pyproject(pyproject_path, [name])
+        _remove_from_pyproject(pyproject_path, [name], [d.name])
         if d.exists():
             try: ans = input(f"Remove directory {d}? [y/N] ")
             except EOFError: ans = ""
