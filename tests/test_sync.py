@@ -118,6 +118,13 @@ def test_rustc_wrapper_preserves_custom_and_migrates_legacy(tmp_path):
     assert core.tomllib.loads(config.read_text())['build']['rustc-wrapper'] == str(script)
     assert subprocess.run([str(script), 'hi'], capture_output=True, text=True, check=True).stdout == f'conf={tmp_path/".cargo/sccache.toml"} args=hi' 
 
+    # Upgrades bare sccache path to wrapper script when workspace sccache.toml exists
+    script.unlink()
+    config.write_text(f'[build]\nrustc-wrapper = "{sc}"\n')
+    core._sync_cargo_wrapper(tmp_path, env={'PATH': str(fake_bin)})
+    assert core.tomllib.loads(config.read_text())['build']['rustc-wrapper'] == str(script)
+    assert script.exists()
+
 
 def test_remove_from_pyproject(tmp_path):
     pyproject = tmp_path/'pyproject.toml'

@@ -1089,10 +1089,11 @@ def _sync_cargo_wrapper(root: Path, env: dict = None):
         print("⚠️  sccache not found; Rust builds won't use compiler caching. Run ws-setup to install it.")
     elif _sccache_r2_needs_setup(root):
         print("⚠️  SCCACHE_R2 is set, but sccache is not configured for it yet. Run ws-setup to configure it.")
-    if current and current not in (str(script), str(legacy)): return
+    managed = bool(current) and (current in (str(script), str(legacy)) or Path(current).name.lower() in ("sccache", "sccache.exe"))
+    if current and not managed: return
     if legacy.exists(): legacy.unlink()
     if not sccache:
-        if current in (str(script), str(legacy)):
+        if managed:
             del doc["build"]["rustc-wrapper"]
             write_if_changed(config, tomlkit.dumps(doc))
         return
