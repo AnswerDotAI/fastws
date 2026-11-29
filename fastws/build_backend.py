@@ -1,4 +1,11 @@
-r"Maturin build backend whose editable installs skip Rust when configured with `metadata-only`, and whose wheels can include Cargo binaries."
+r"""Maturin build backend whose editable installs skip Rust when configured with `metadata-only`, and whose wheels can include Cargo binaries.
+
+Configure `build-backend = "fastws.build_backend"` in `pyproject.toml` to share `maturin`'s wheel and sdist hooks while letting `uv` install editable metadata without rebuilding Rust extensions (`prepare_metadata_for_build_editable`, `build_sdist`, and `get_requires_for_build_*` re-export `maturin`'s hooks).
+"""
+# - order: 5
+# - title: PEP 517 build backend
+
+__all__ = ["build_wheel", "build_editable", "prepare_metadata_for_build_wheel"]
 import argparse, base64, csv, hashlib, io
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -28,13 +35,22 @@ def _stage(config_settings, default_profile='release'):
         zig=args.zig, manylinux=args.manylinux)
 
 
-def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+def build_wheel(
+    wheel_directory:str|Path, # Directory where the wheel is written
+    config_settings:dict=None, # PEP 517 config settings forwarded to `maturin`
+    metadata_directory:str|Path=None, # Pre-built `.dist-info` directory, if available
+)->str: # Built wheel filename
+    "Stage opted-in Cargo binaries when `[tool.fastws].native-binaries` is enabled, then build a wheel with `maturin`."
     _stage(config_settings)
     return maturin.build_wheel(wheel_directory, config_settings, metadata_directory)
 
 
-def build_editable(wheel_directory, config_settings=None, metadata_directory=None):
-    r"Build a metadata-only editable wheel when `config_settings` sets `metadata-only`; delegate to maturin otherwise."
+def build_editable(
+    wheel_directory:str|Path, # Directory where the editable wheel is written
+    config_settings:dict=None, # PEP 660 config settings; setting `metadata-only` skips Rust compilation
+    metadata_directory:str|Path=None, # Pre-built `.dist-info` directory, if available
+)->str: # Built editable wheel filename
+    r"Build a metadata-only editable wheel when `config_settings` sets `metadata-only`, or stage binaries and delegate to `maturin` otherwise."
     if str((config_settings or {}).get(METADATA_ONLY, '')).lower() in ('', '0', 'false'):
         _stage(config_settings, default_profile='dev')
         return maturin.build_editable(wheel_directory, config_settings, metadata_directory)
@@ -57,7 +73,11 @@ def build_editable(wheel_directory, config_settings=None, metadata_directory=Non
         return filename
 
 
-def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None):
+def prepare_metadata_for_build_wheel(
+    metadata_directory:str|Path, # Directory where `.dist-info` metadata is written
+    config_settings:dict=None, # PEP 517 config settings forwarded to `maturin`
+)->str: # Name of the created `.dist-info` directory
+    "Ensure `tool.maturin.data` exists if configured, then delegate metadata preparation to `maturin`."
     if data := settings(Path.cwd())['maturin'].get('data'): (Path.cwd()/data).mkdir(parents=True, exist_ok=True)
     return maturin.prepare_metadata_for_build_wheel(metadata_directory, config_settings)
 

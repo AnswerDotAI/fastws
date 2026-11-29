@@ -1,13 +1,18 @@
-"Fast workspace tools for multi-repo management."
+"""Fast workspace tools for multi-repo management.
+
+Each command is exposed both as a `ws-*` or `cargo-*` CLI entry point and as a Python function re-exported at top-level `fastws`. Commands locate the workspace root from `workspace`, the active virtual environment's parent, or the current directory, and raise `SystemExit` on invalid arguments or repository state.
+"""
+# - order: 2
+# - title: Workspace commands
 
 __all__ = ["ws_setup", "ws_clone", "ws_pull", "ws_status", "ws_branches", "ws_build", "ws_sync", "ws_add", "ws_remove", "cargo_develop", "cargo_stage", "cargo_setup"]
 
-import configparser, fnmatch, json, os, re, shlex, shutil, subprocess, sys, tarfile, time
+import fnmatch, json, os, re, shlex, shutil, subprocess, sys, tarfile, time
 from pathlib import Path
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from tempfile import TemporaryDirectory
-from urllib.parse import parse_qs, unquote, urlsplit
 
 from fastcore.parallel import parallel_async, parallel_async_gen
 from fastcore.script import call_parse
@@ -487,12 +492,7 @@ def _setup_tools(root: Path, repos_file: str = "repos.txt", env: dict = None) ->
                     subprocess.run([cargo, "install", "sccache", "--locked"], env=env, check=True)
                     actions.append("installed sccache")
                 else: print("⚠️  cargo not found; install Rust first, then rerun ws-setup to install sccache.")
-            if _sync_sccache_config(root):
-                actions.append("configured sccache for SCCACHE_R2")
-                if sccache := which("sccache"):
-                    subprocess.run([sccache, "--stop-server"], env=env | {"SCCACHE_CONF": str(_sccache_config_path(root))}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                if (wrap := root/".cargo/rustc-wrapper").exists(): wrap.touch()  # invalidate Cargo's cached .rustc_info.json
-            _sync_cargo_wrapper(root, env=env)
+            if _sync_cargo_wrapper(root, env=env): actions.append("configured sccache")
     if js_members:
         if not which("vp"):
             if os.name == "nt": raise SystemExit("Install Vite+ from https://viteplus.dev, then rerun ws-setup.")
@@ -508,6 +508,8 @@ def _setup_tools(root: Path, repos_file: str = "repos.txt", env: dict = None) ->
                     if not (p and os.path.samefile(p, vp)):
                         print(f"⚠️  {t} still resolves to {p or 'nothing'} rather than vp; put Vite+'s bin dir first on PATH (e.g. ~/.config/vite-plus/env).")
     return actions, env
+
+"""## Setup, cloning, and status"""
 
 @call_parse
 def ws_setup(
@@ -811,6 +813,8 @@ def _cli_errors():
         raise SystemExit(e.returncode) from None
     except ConfigError as e: raise SystemExit(str(e)) from None
 
+"""## Building and Cargo"""
+
 @call_parse(pos=['command'])
 def cargo_develop(
     command: str = 'develop', # Subcommand name supplied by Cargo
@@ -862,12 +866,9 @@ def ws_build(
     existing.update({('npm', n): paths for n,paths in _npm_dists_by_pkg(out_path).items()})
     if selected_wasm:
         _check_rustup(wasm=True)
-        from .cargo import develop
         try:
             native_wasm = [repo for repo in selected_wasm if _is_maturin_native(repo)]
-            if native_wasm:
-                with ThreadPoolExecutor(max_workers=workers) as ex: list(ex.map(develop, native_wasm))
-            with ThreadPoolExecutor(max_workers=workers) as ex: list(ex.map(_build_wasm, selected_wasm))
+            _build_native_and_wasm(native_wasm, selected_wasm, workers)
         except subprocess.CalledProcessError as e: raise SystemExit(e.returncode) from None
     wasm_dists = {}
     for repo, (_, pkg_dir) in selected_wasm.items():
@@ -1003,8 +1004,12 @@ def _entry_changes(current, new):
     "Added and removed keys, in the order supplied."
     return [k for k in new if k not in current], [k for k in current if k not in new]
 
-def cargo_setup(root, *, root_dir=False):
-    "Regenerate local Cargo patches and the compile-lock wrapper without pulling or building; root_dir enables Cargo's common source root."
+def cargo_setup(
+    root:str|Path, # Workspace root directory (expands `~`)
+    *,
+    root_dir:bool=False, # Write `[unstable] root-dir` so Cargo uses a common source root
+)->tuple[list[str], list[str]]: # `(added, removed)` patch crate names
+    "Regenerate local Cargo patches and the compile-lock wrapper without pulling or building."
     root = Path(root).expanduser().resolve()
     _sync_cargo_wrapper(root)
     return _sync_cargo_patches(root, root_dir=root_dir)
@@ -1053,145 +1058,76 @@ def _sync_cargo_patches(root: Path, root_dir=False) -> tuple[list[str], list[str
     if not write_if_changed(config, rendered): return [], []
     return added, removed
 
-_SCCACHE_AWS_PROFILE = "r2-sccache"
-
 def _sccache_config_path(root: Path) -> Path: return root/".cargo"/"sccache.toml"
 
 def _sccache_disk_dir() -> Path: return Path(d).expanduser() if (d := os.environ.get("SCCACHE_DIR")) else xdg_cache_home()/"sccache"
 
-def _aws_creds_path() -> Path: return Path(os.environ.get("AWS_SHARED_CREDENTIALS_FILE", Path.home()/".aws/credentials")).expanduser()
-
-def _parse_sccache_r2(url: str) -> dict:
-    "Parse `SCCACHE_R2` (`https://[key:secret@]<acct>.r2.cloudflarestorage.com/<bucket>[/prefix][?rw_mode=READ_ONLY]`)."
-    u = urlsplit(url.strip())
-    if u.scheme not in ("http", "https") or not u.hostname:
-        raise SystemExit("Invalid SCCACHE_R2 URL: expected https://[key:secret@]<endpoint>/<bucket>")
-    parts = [p for p in u.path.strip("/").split("/") if p]
-    if not parts: raise SystemExit("Invalid SCCACHE_R2 URL: missing bucket name in path")
-    if (u.username is None) != (u.password is None):
-        raise SystemExit("Invalid SCCACHE_R2 URL: specify both access key and secret key, or neither")
-    endpoint = f"{u.scheme}://{u.hostname}" + (f":{u.port}" if u.port else "")
-    rw_mode = parse_qs(u.query).get("rw_mode", [None])[0]
-    access_key = unquote(u.username) if u.username is not None else None
-    secret_key = unquote(u.password) if u.password is not None else None
-    return dict(endpoint=endpoint, bucket=parts[0], key_prefix="/".join(parts[1:]),
-        use_ssl=(u.scheme == "https"), access_key=access_key, secret_key=secret_key, rw_mode=rw_mode)
-
-def _has_aws_profile(profile: str = _SCCACHE_AWS_PROFILE) -> bool:
-    path = _aws_creds_path()
-    if not path.exists(): return False
-    cp = configparser.RawConfigParser()
-    cp.read(path)
-    return cp.has_section(profile)
-
-def _sync_aws_profile(access_key: str, secret_key: str, profile: str = _SCCACHE_AWS_PROFILE) -> bool:
-    "Write or update `profile` in AWS credentials without disturbing other profiles; return True if changed."
-    path = _aws_creds_path()
-    cp = configparser.RawConfigParser()
-    if path.exists(): cp.read(path)
-    if cp.has_section(profile) and cp.get(profile, "aws_access_key_id", fallback=None) == access_key \
-            and cp.get(profile, "aws_secret_access_key", fallback=None) == secret_key: return False
-    if not cp.has_section(profile): cp.add_section(profile)
-    cp.set(profile, "aws_access_key_id", access_key)
-    cp.set(profile, "aws_secret_access_key", secret_key)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w") as f: cp.write(f)
-    if os.name != "nt": path.chmod(0o600)
-    return True
-
-def _sccache_uses_s3(root: Path) -> bool:
-    path = _sccache_config_path(root)
-    if not path.exists(): return False
-    try: return "s3" in path.read_toml().get("cache", {})
-    except tomllib.TOMLDecodeError: return False
-
-def _render_sccache_config(root: Path, spec: dict, content: str) -> str:
-    "Return sccache TOML config with `root` in `basedirs`, multilevel `disk`+`s3`, and `[cache.s3]` from `spec`."
+def _render_sccache_config(root: Path, content: str) -> str:
+    "Return local-disk sccache TOML config with `root` in `basedirs` and `[cache.disk]`, removing legacy R2 sections."
     doc = tomllib.loads(content) if content else {}
     basedirs = list(doc.get("basedirs", []))
     ws_str = str(root.resolve())
     if ws_str not in basedirs: basedirs.append(ws_str)
     doc["basedirs"] = basedirs
-    if "multilevel" not in doc.get("cache", {}):
-        ml = _toml_table(doc, "cache", "multilevel")
-        ml["chain"], ml["write_error_policy"] = ["disk", "s3"], "l0"
-    if "disk" not in doc.get("cache", {}):
+    cache = _toml_table(doc, "cache")
+    cache.pop("multilevel", None)
+    cache.pop("s3", None)
+    if "disk" not in cache:
         dk = _toml_table(doc, "cache", "disk")
         dk["dir"], dk["size"] = str(_sccache_disk_dir()), 10737418240
-    s3 = _toml_table(doc, "cache", "s3")
-    for k, v in dict(bucket=spec["bucket"], endpoint=spec["endpoint"], region="auto", use_ssl=spec["use_ssl"]).items(): s3[k] = v
-    if spec["key_prefix"]: s3["key_prefix"] = spec["key_prefix"]
-    elif "key_prefix" in s3: del s3["key_prefix"]
-    if spec["rw_mode"]: s3["rw_mode"] = spec["rw_mode"]
-    elif not spec["access_key"]: s3["rw_mode"] = "READ_ONLY"
-    s3["no_credentials"] = not spec["access_key"]
     return dumps_toml(doc)
 
-def _sccache_r2_needs_setup(root: Path) -> bool:
-    url = os.environ.get("SCCACHE_R2", "").strip()
-    if not url: return False
-    try: spec = _parse_sccache_r2(url)
-    except SystemExit: return True
-    cfg_path = _sccache_config_path(root)
-    if not cfg_path.exists(): return True
-    try:
-        original = cfg_path.read_text()
-        if _render_sccache_config(root, spec, original) != original: return True
-    except tomllib.TOMLDecodeError: return True
-    return bool(spec["access_key"]) and not _has_aws_profile()
-
-def _sync_sccache_config(root: Path) -> bool:
-    "Configure sccache multilevel local+R2 caching and isolated AWS profile from `SCCACHE_R2`; return True if anything changed."
-    url = os.environ.get("SCCACHE_R2", "").strip()
-    if not url: return False
-    spec = _parse_sccache_r2(url)
-    changed = bool(spec["access_key"]) and _sync_aws_profile(spec["access_key"], spec["secret_key"])
+def _sync_sccache_config(root: Path, sccache: str = None, env: dict = None) -> bool:
+    "Configure workspace-local disk sccache (`basedirs` and `[cache.disk]`), restarting sccache if the config changed."
     cfg_path = _sccache_config_path(root)
     original = cfg_path.read_text() if cfg_path.exists() else ""
-    new = _render_sccache_config(root, spec, original)
+    new = _render_sccache_config(root, original)
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    if write_if_changed(cfg_path, new): changed = True
-    return changed
+    if not write_if_changed(cfg_path, new): return False
+    if sccache:
+        subprocess.run([sccache, "--stop-server"], env=(os.environ if env is None else env) | {"SCCACHE_CONF": str(cfg_path)},
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if (wrap := root/".cargo/sccache").exists(): wrap.touch()  # invalidate Cargo's cached .rustc_info.json
+    return True
 
-def _sync_cargo_wrapper(root: Path, env: dict = None):
-    "Configure Cargo's `rustc-wrapper` for `sccache` (with workspace `SCCACHE_CONF`, R2 profile, and optional Linux `flock` timing lock)."
-    config, script, legacy = root/".cargo"/"config.toml", root/".cargo"/"rustc-wrapper", root/".cargo"/"rustc-lock"
+def _sync_cargo_wrapper(root: Path, env: dict = None) -> bool:
+    "Configure Cargo's `rustc-wrapper` for local-disk `sccache` (with workspace `SCCACHE_CONF` and optional Linux `flock` timing lock)."
+    config, script = root/".cargo"/"config.toml", root/".cargo"/"sccache"
+    legacy = root/".cargo"/"rustc-wrapper", root/".cargo"/"rustc-lock"
     doc = tomllib.loads(config.read_text()) if config.exists() else {}
     current = doc.get("build", {}).get("rustc-wrapper")
     path_env = (env or os.environ).get("PATH")
     if not (sccache := shutil.which("sccache", path=path_env)):
         print("⚠️  sccache not found; Rust builds won't use compiler caching. Run ws-setup to install it.")
-    elif _sccache_r2_needs_setup(root):
-        print("⚠️  SCCACHE_R2 is set, but sccache is not configured for it yet. Run ws-setup to configure it.")
-    managed = bool(current) and (current in (str(script), str(legacy)) or Path(current).name.lower() in ("sccache", "sccache.exe"))
-    if current and not managed: return
-    if legacy.exists(): legacy.unlink()
+    managed = bool(current) and (current in {str(p) for p in (script, *legacy)} or Path(current).name.lower() in ("sccache", "sccache.exe"))
+    if current and not managed: return False
+    for p in legacy: p.unlink(missing_ok=True)
     if not sccache:
         if managed:
             del doc["build"]["rustc-wrapper"]
             write_if_changed(config, dumps_toml(doc))
-        return
+        return False
+    changed = _sync_sccache_config(root, sccache=sccache, env=env)
     conf = _sccache_config_path(root)
-    use_conf, use_profile = conf.exists(), _sccache_uses_s3(root) and _has_aws_profile()
     use_lock = bool(_fastws_cfg(root).get("timing-lock")) and bool(shutil.which("flock", path=path_env))
-    if os.name == "nt" or not (use_conf or use_profile or use_lock):
+    if os.name == "nt":
         wrapper = sccache
         if script.exists(): script.unlink()
     else:
-        lines = ["#!/bin/sh"]
-        if use_profile:
-            lines += ["unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN", f"export AWS_PROFILE={_SCCACHE_AWS_PROFILE}"]
-        if use_conf: lines.append(f"export SCCACHE_CONF={shlex.quote(str(conf))}")
+        lines = ["#!/bin/sh", f"export SCCACHE_CONF={shlex.quote(str(conf))}"]
         if use_lock:
             lines += ["flock -s /tmp/aai-ws-timing.gate true", f'exec flock -s /tmp/aai-ws-timing.lock {shlex.quote(sccache)} "$@"']
         else: lines.append(f'exec {shlex.quote(sccache)} "$@"')
         script.parent.mkdir(exist_ok=True)
-        if write_if_changed(script, "\n".join(lines) + "\n"): script.chmod(0o755)
+        if write_if_changed(script, "\n".join(lines) + "\n"):
+            script.chmod(0o755)
+            changed = True
         wrapper = str(script)
-    if current == wrapper: return
-    _toml_table(doc, "build")["rustc-wrapper"] = wrapper
-    config.parent.mkdir(exist_ok=True)
-    write_if_changed(config, dumps_toml(doc))
+    if current != wrapper:
+        _toml_table(doc, "build")["rustc-wrapper"] = wrapper
+        config.parent.mkdir(exist_ok=True)
+        if write_if_changed(config, dumps_toml(doc)): changed = True
+    return changed
 
 def _cargo_dep_tables(data, every=False):
     "A manifest's dependency and build-dependency tables, top-level and per target; with `every`, its dev-dependency tables and `[workspace.dependencies]` too"
@@ -1423,10 +1359,26 @@ def _sync_cargo_env(repo: Path) -> dict[str, str] | None:
     return {"CARGO_INCREMENTAL": "0"} if g.exists and g.status("--porcelain") == "" else None
 
 def _build_wasm(repo: Path, env: dict = None):
-    "Run `cargo wasm` in `repo` through the workspace's configured Cargo."
+    "Run `cargo wasm` in `repo` through the workspace's configured Cargo, isolated under `<target>/wasm`."
     from .cargo import _cargo_command
     cmd, cmd_env = _cargo_command("wasm", env=env)
+    base = cmd_env.get("CARGO_TARGET_DIR")
+    target = (repo.resolve() / Path(base).expanduser() if base else repo.resolve() / "target") / "wasm"
+    cmd_env["CARGO_TARGET_DIR"] = str(target)
     subprocess.run(cmd, cwd=repo, env=cmd_env, check=True)
+
+def _build_native_and_wasm(native: list[Path], wasm_pkgs, workers: int, *, env_fn=None):
+    "Build native Rust/Python projects and wasm packages concurrently, then run post-develop hooks and refresh wasm assets."
+    from .cargo import develop, post_develop
+    wasm_list = list(wasm_pkgs)
+    if not native and not wasm_list: return
+    envs = {d: env_fn(d) for d in dict.fromkeys([*wasm_list, *native])} if env_fn else {}
+    jobs = [partial(_build_wasm, d, env=envs.get(d)) for d in wasm_list] + [partial(develop, d, env=envs.get(d), post=False) for d in native]
+    with ThreadPoolExecutor(max_workers=workers) as ex: list(ex.map(lambda fn: fn(), jobs))
+    wasm_set = set(wasm_list)
+    refresh = [d for d in native if post_develop(d, env=envs.get(d)) and d in wasm_set]
+    if refresh:
+        with ThreadPoolExecutor(max_workers=workers) as ex: list(ex.map(lambda d: _build_wasm(d, env=envs.get(d)), refresh))
 
 def _run_quiet(cmd: list[str], cwd: Path):
     "Run `cmd`, hiding routine output on success and printing captured output to stderr on failure."
@@ -1448,6 +1400,8 @@ def _sync_js(root: Path, build_workers: int):
     "Install the workspace with Vite+ and run topological JavaScript builds."
     _run_quiet(["vp", "install", "--silent"], root)
     _build_js(root, build_workers)
+
+"""## Syncing and membership"""
 
 @call_parse
 async def ws_sync(
@@ -1512,16 +1466,12 @@ async def ws_sync(
             native = [d.resolve() for _,d in projects if _is_maturin_native(d)]
             post_js = [d for d in native if _is_bin_with_js(d)]
             pre_js = [d for d in native if d not in post_js]
-            sync_develop = lambda d: develop(d, env=_sync_cargo_env(d))
-            if pre_js:
-                with ThreadPoolExecutor(max_workers=build_workers) as ex: list(ex.map(sync_develop, pre_js))
-            if wasm_pkgs:
-                with ThreadPoolExecutor(max_workers=build_workers) as ex: list(ex.map(lambda d: _build_wasm(d, env=_sync_cargo_env(d)), wasm_pkgs))
+            _build_native_and_wasm(pre_js, wasm_pkgs, build_workers, env_fn=_sync_cargo_env)
             if up: _upgrade_stamp(root).touch()
             if cargo_up: _upgrade_stamp(root, "fastws-cargo-upgraded").touch()
             if js_members: _sync_js(root, build_workers)
             if post_js:
-                with ThreadPoolExecutor(max_workers=build_workers) as ex: list(ex.map(sync_develop, post_js))
+                with ThreadPoolExecutor(max_workers=build_workers) as ex: list(ex.map(lambda d: develop(d, env=_sync_cargo_env(d)), post_js))
         finally: _warn_merged(merged)
 
 @call_parse

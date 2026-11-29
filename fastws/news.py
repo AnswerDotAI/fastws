@@ -1,4 +1,9 @@
-"Summarize published releases or default-branch changes across a workspace."
+"""Summarize published releases or default-branch changes across a workspace.
+
+Requires the optional `news` extra (`fastws-cli[news]`) for `fastllm` and `rich`. When `--since-last` is set, per-repo timestamps are saved in `.git/fastws-news.json` so subsequent runs only inspect newer activity; invalid arguments or per-repo errors exit with `SystemExit`.
+"""
+# - order: 4
+# - title: Workspace news
 
 __all__ = ["ws_news"]
 

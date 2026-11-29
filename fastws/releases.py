@@ -1,6 +1,12 @@
-"Check which workspace repos have commits since their newest release."
+"""Check which workspace repos have commits since their newest release.
 
-__all__ = ["DEFAULT_SKIP", "check_release", "check_releases", "ws_releases"]
+Repos without GitHub releases report `None`. Commit messages matching `DEFAULT_SKIP`, `[tool.fastws].release_skip`, or `skip` are ignored; GitHub API failures per repo are captured inside `ReleaseReport`.
+"""
+# - order: 3
+# - title: Checking unreleased commits
+from __future__ import annotations
+
+__all__ = ["DEFAULT_SKIP", "ws_releases", "check_releases", "check_release", "ReleaseReport"]
 
 import re
 from pathlib import Path
@@ -16,6 +22,44 @@ from .core import _fastws_cfg, _load_repo_entries, _resolve_path, _ws_root
 DEFAULT_SKIP = ["bump$", "Bump version to ", "meta", "auto", "README", "regen readme", "nbdev regen",
     "update .gitignore", r"\.?gitignore$", "workflow", "chkstyle skip", "tests$", "md$", "docs?$", "clean$", "CI$", "ignore$", "allowed_metadata_keys$"]
 
+@call_parse
+async def ws_releases(
+    project: str = None,  # Limit to this package's transitive workspace dependencies (default: the repo containing cwd, if any)
+    skip: str = None,  # Extra start-of-message regex for commits that need no release
+    workspace: str = "",  # Workspace root (defaults to the active venv's parent, else cwd)
+    repos_file: str = "repos.txt",  # File containing repo list
+    nodeps: bool = False,  # Report only the project itself, not its dependency closure
+):
+    "Report workspace repos with commits since their newest release."
+    print(repr(await check_releases(project=project, skip=skip, workspace=workspace, repos_file=repos_file, nodeps=nodeps)))
+
+async def check_releases(
+    project:str=None, # Limit to this package's transitive workspace dependencies (default: the repo containing cwd, if any)
+    skip=None, # Extra start-of-message regex or list of regexes for commits that need no release
+    workspace:str="", # Workspace root (defaults to the active venv's parent, else cwd)
+    repos_file:str="repos.txt", # File containing the repo list
+    nodeps:bool=False, # Report only `project` itself rather than its dependency closure
+)->ReleaseReport: # Rows of `(repo, pending)` across the selected workspace repos
+    """Check workspace repos for unreleased commits.
+
+    Passing `project` (or running inside a member checkout) restricts the check to that package's transitive dependency closure, or to the package itself with `nodeps=True`. Repos listed in `[tool.fastws].release_exclude` are skipped.
+    """
+    root = _ws_root(workspace)
+    repos = [r for r,_,_ in _load_repo_entries(_resolve_path(root, repos_file), root)]
+    excl = {e.casefold() for e in _fastws_cfg(root).get("release_exclude", [])}
+    repos = [r for r in repos if r.split("/")[-1].casefold() not in excl]
+    if project is None: project = _cwd_project(root, repos_file)
+    if nodeps and not project: raise SystemExit("nodeps requires a project: pass one, or run from inside a repo")
+    if project:
+        g = local_dep_graph(root)
+        key = project.casefold()
+        if key not in g: key = next((k for k, v in g.items() if v[0].casefold() == key), key)
+        dirs = {g[key][0]} if nodeps else dep_closure(key, g)
+        repos = [r for r in repos if r.split("/")[-1] in dirs]
+    pats = _skip_pats(skip, root)
+    res = await parallel_async(check_release, repos, skip=pats, return_exceptions=True)
+    return ReleaseReport(zip([r.split("/")[-1] for r in repos], res))
+
 def _skip_pats(skip=None, root: Path|None = None) -> list[re.Pattern]:
     "Compiled skip patterns: defaults + `[tool.fastws].release_skip` from the workspace pyproject + `skip`."
     pats = list(DEFAULT_SKIP)
@@ -30,8 +74,11 @@ def _newest_tag(rels) -> str|None:
         except InvalidVersion: return Version("0")
     return max(rels, key=key).tag_name if rels else None
 
-async def check_release(repo: str, skip=None) -> list[str]|None:
-    "First lines of commits on main since `repo`'s newest release; None when it has no releases. `repo` is 'name' or 'owner/name' (default owner AnswerDotAI)."
+async def check_release(
+    repo:str, # Repository name (`'name'` or `'owner/name'`; default owner is `AnswerDotAI`)
+    skip=None, # Extra start-of-message regex, list of regexes, or precompiled `re.Pattern` list to ignore
+)->list[str]|None: # First lines of commits on the default branch since the newest release, or `None` when the repo has no releases
+    "Return unreleased commit summaries for one GitHub repository."
     owner, _, name = repo.rpartition("/")
     api = GhApi(owner=owner or "AnswerDotAI", repo=name)
     tag = _newest_tag(await api.repos.list_releases(per_page=100))
@@ -44,7 +91,12 @@ async def check_release(repo: str, skip=None) -> list[str]|None:
     return [m for c in cmp.commits if not any(p.match(m := c.commit["message"].splitlines()[0]) for p in pats)]
 
 class ReleaseReport(list):
-    "Rows of (repo, pending): pending is a list of commit summaries, None (no releases), or an Exception."
+    r"""Rows of `(repo, pending)` where `pending` is a list of commit summaries, `None` (no releases), or an `Exception`.
+
+    ```{python}
+    repr(ReleaseReport([('fastcore', ['Fix edge case']), ('fastship', []), ('newpkg', None)]))
+    ```
+    """
     def __repr__(self):
         out = []
         for repo, pending in self:
@@ -63,31 +115,4 @@ def _cwd_project(root: Path, repos_file: str = "repos.txt") -> str|None:
         if cwd.is_relative_to(d.resolve()): return d.name
     return None
 
-async def check_releases(project: str = None, skip=None, workspace: str = "", repos_file: str = "repos.txt", nodeps: bool = False) -> ReleaseReport:
-    "Sweep every workspace repo for unreleased commits; a `project` (given, or detected from cwd inside a member checkout) limits the sweep to its transitive dependency closure, or to itself alone with `nodeps`. `[tool.fastws].release_exclude` names repos to leave out (apps that deploy rather than release)."
-    root = _ws_root(workspace)
-    repos = [r for r,_,_ in _load_repo_entries(_resolve_path(root, repos_file), root)]
-    excl = {e.casefold() for e in _fastws_cfg(root).get("release_exclude", [])}
-    repos = [r for r in repos if r.split("/")[-1].casefold() not in excl]
-    if project is None: project = _cwd_project(root, repos_file)
-    if nodeps and not project: raise SystemExit("nodeps requires a project: pass one, or run from inside a repo")
-    if project:
-        g = local_dep_graph(root)
-        key = project.casefold()
-        if key not in g: key = next((k for k, v in g.items() if v[0].casefold() == key), key)
-        dirs = {g[key][0]} if nodeps else dep_closure(key, g)
-        repos = [r for r in repos if r.split("/")[-1] in dirs]
-    pats = _skip_pats(skip, root)
-    res = await parallel_async(check_release, repos, skip=pats, return_exceptions=True)
-    return ReleaseReport(zip([r.split("/")[-1] for r in repos], res))
 
-@call_parse
-async def ws_releases(
-    project: str = None,  # Limit to this package's transitive workspace dependencies (default: the repo containing cwd, if any)
-    skip: str = None,  # Extra start-of-message regex for commits that need no release
-    workspace: str = "",  # Workspace root (defaults to the active venv's parent, else cwd)
-    repos_file: str = "repos.txt",  # File containing repo list
-    nodeps: bool = False,  # Report only the project itself, not its dependency closure
-):
-    "Report workspace repos with commits since their newest release."
-    print(repr(await check_releases(project=project, skip=skip, workspace=workspace, repos_file=repos_file, nodeps=nodeps)))

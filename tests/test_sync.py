@@ -88,26 +88,30 @@ My_Pkg = { path = "../somewhere", editable = true }
 
 @pytest.mark.skipif(os.name == 'nt', reason='Unix shell wrapper test')
 def test_rustc_wrapper_preserves_custom_and_migrates_legacy(tmp_path):
-    config, script, legacy, wrap = tmp_path/'.cargo'/'config.toml', tmp_path/'.cargo'/'rustc-wrapper', tmp_path/'.cargo'/'rustc-lock', tmp_path/'wrap'
+    config, script = tmp_path/'.cargo'/'config.toml', tmp_path/'.cargo'/'sccache'
+    old_wrap, legacy, wrap = tmp_path/'.cargo'/'rustc-wrapper', tmp_path/'.cargo'/'rustc-lock', tmp_path/'wrap'
     config.parent.mkdir()
     config.write_text(f'[build]\nrustc-wrapper = "{wrap}"\n')
     core._sync_cargo_wrapper(tmp_path)
     assert core.tomllib.loads(config.read_text())['build']['rustc-wrapper'] == str(wrap)
     assert not script.exists()
 
-    # Migrates legacy python rustc-lock to minimal #!/bin/sh wrapper with SCCACHE_CONF
+    # Migrates legacy wrappers to minimal #!/bin/sh .cargo/sccache with SCCACHE_CONF (so cc-rs also wraps C/C++/asm)
     fake_bin = tmp_path/'bin'
     fake_bin.mkdir()
     sc = fake_bin/'sccache'
     sc.write_text('#!/bin/sh\nprintf "conf=%s args=%s" "$SCCACHE_CONF" "$*"\n')
     sc.chmod(0o755)
     legacy.write_text('#!/usr/bin/env python3\n')
-    (tmp_path/'.cargo'/'sccache.toml').write_text('[cache.disk]\ndir = "/tmp/sc"\n')
-    config.write_text(f'[build]\nrustc-wrapper = "{legacy}"\n')
+    old_wrap.write_text('#!/bin/sh\n')
+    (tmp_path/'.cargo'/'sccache.toml').write_text('[cache.multilevel]\nchain = ["disk", "s3"]\n[cache.disk]\ndir = "/tmp/sc"\n[cache.s3]\nbucket = "old"\n')
+    config.write_text(f'[build]\nrustc-wrapper = "{old_wrap}"\n')
     core._sync_cargo_wrapper(tmp_path, env={'PATH': str(fake_bin)})
-    assert not legacy.exists()
+    assert not legacy.exists() and not old_wrap.exists()
     assert core.tomllib.loads(config.read_text())['build']['rustc-wrapper'] == str(script)
-    assert subprocess.run([str(script), 'hi'], capture_output=True, text=True, check=True).stdout == f'conf={tmp_path/".cargo/sccache.toml"} args=hi' 
+    assert subprocess.run([str(script), 'hi'], capture_output=True, text=True, check=True).stdout == f'conf={tmp_path/".cargo/sccache.toml"} args=hi'
+    sc_data = core.tomllib.loads((tmp_path/'.cargo'/'sccache.toml').read_text())
+    assert sc_data['cache'] == {'disk': {'dir': '/tmp/sc'}} and 'AWS_PROFILE' not in script.read_text()
 
     # Upgrades bare sccache path to wrapper script when workspace sccache.toml exists
     script.unlink()

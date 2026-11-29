@@ -123,16 +123,9 @@ ws-setup owner/workspace ~/my-workspace --python 3.13
 
 With `repo` and `dest`, `ws-setup` clones the workspace repo into a new directory (which must not exist, including as an empty directory or symlink), creates its `.venv`, installs fastws, clones the workspace repos, installs any missing Rust/WebAssembly/JavaScript prerequisites and `sccache` config, and runs that environment's `ws-sync`. It targets the new environment even when another workspace or uv tool environment is already active, and never changes shell startup files or harness settings. A failed step leaves the checkout in place for inspection.
 
-With no `repo`, `ws-setup` inspects the existing workspace and completes any missing steps idempotently: installing `rustup` and `wasm32-unknown-unknown` when Rust/WebAssembly packages are present, installing `sccache`, installing Vite+ (`vp`) and enabling its managed `node`/`pnpm` shims when JavaScript packages are present, and configuring `sccache` when `SCCACHE_R2` is set.
+With no `repo`, `ws-setup` inspects the existing workspace and completes any missing steps idempotently: installing `rustup` and `wasm32-unknown-unknown` when Rust/WebAssembly packages are present, installing and configuring local-disk `sccache`, and installing Vite+ (`vp`) and enabling its managed `node`/`pnpm` shims when JavaScript packages are present.
 
-Set `SCCACHE_R2` to a single R2 URL to configure multilevel local-disk + Cloudflare R2 `sccache` caching:
-
-```bash
-export SCCACHE_R2="https://<access_key_id>:<secret_access_key>@<account_id>.r2.cloudflarestorage.com/<bucket>"
-ws-setup
-```
-
-`ws-setup` writes `[cache.multilevel]` (`disk` + `s3`), `[cache.disk]`, `[cache.s3]`, and the workspace root under `basedirs` into the workspace-local `.cargo/sccache.toml` (referenced via `SCCACHE_CONF` in `.cargo/rustc-wrapper`), preserving existing `basedirs` and unrelated sections. Credentials are written to an isolated `[r2-sccache]` profile in `~/.aws/credentials` (leaving `[default]` untouched), and `.cargo/rustc-wrapper` selects that profile for `sccache`. Append `?rw_mode=READ_ONLY` for read-only tokens, omit credentials for public read-only buckets, or add `/<prefix>` after `<bucket>` for a `key_prefix`.
+Both `ws-setup` and `ws-sync` maintain `.cargo/sccache.toml` with the workspace root under `basedirs` and a 10 GiB `[cache.disk]` cache (referenced via `SCCACHE_CONF` in `.cargo/sccache`), preserving existing `basedirs`, custom `[cache.disk]` settings, and unrelated sections.
 
 ### `ws-clone`
 
@@ -276,7 +269,7 @@ Sync also defaults `[term] quiet = true` in that file to suppress routine Cargo 
 
 Do not commit a `Cargo.lock` generated under these patches. Its source-less local entries cannot be resolved on another machine.
 
-Sync configures Cargo's `rustc-wrapper` in `.cargo/config.toml` for `sccache` (preserving any custom third-party wrapper already configured). When `.cargo/sccache.toml`, an isolated `[r2-sccache]` AWS profile, or opt-in `[tool.fastws] timing-lock = true` (Linux `flock(1)` on `/tmp/aai-ws-timing.{gate,lock}`) is active, sync writes a minimal `#!/bin/sh` script at `.cargo/rustc-wrapper` that exports `SCCACHE_CONF` / `AWS_PROFILE=r2-sccache` (clearing ambient `AWS_*` keys) and execs `sccache` with zero Python startup overhead. If `sccache` isn't installed—or `SCCACHE_R2` is set without matching `sccache` config—sync warns and tells you to run `ws-setup`.
+Sync configures Cargo's `rustc-wrapper` in `.cargo/config.toml` for local-disk `sccache` (preserving any custom third-party wrapper already configured). It maintains `.cargo/sccache.toml` (`basedirs` and `[cache.disk]`, stripping any legacy `[cache.multilevel]`/`[cache.s3]` entries) and writes a minimal `#!/bin/sh` script at `.cargo/sccache` (named `sccache` so `cc-rs` also wraps C/C++/assembly build scripts) that exports `SCCACHE_CONF` (plus optional Linux `flock(1)` on `/tmp/aai-ws-timing.{gate,lock}` when `[tool.fastws] timing-lock = true`) and execs `sccache` with zero Python startup overhead. If `sccache` isn't installed, sync warns and tells you to run `ws-setup`.
 
 For an isolated build workspace, `fastws.core.cargo_setup(root)` regenerates these Cargo patches and the same compiler wrapper without pulling, syncing Python or building.
 
@@ -290,9 +283,9 @@ Before `uv sync`, fastws regenerates `tool.uv.no-build-isolation-package` and `[
 
 After `uv sync`, fastws writes `_fastws_pytest.pth` into the workspace venv's `site-packages` to default `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`, keeping pytest plugins installed for one repo from leaking into others. Repos enable the plugins they need via `-p` in `addopts` (override for a run with `PYTEST_DISABLE_PLUGIN_AUTOLOAD=""`).
 
-After `uv sync`, fastws runs `cargo develop` in mixed Rust/Python projects and `bindings = "bin"` Rust CLI projects without a `package.json`, with up to one project per CPU building concurrently by default. For clean Git checkouts, sync sets `CARGO_INCREMENTAL=0` on `cargo develop` and `cargo wasm` (unless `CARGO_INCREMENTAL` is already set) so `sccache` caches workspace crates; dirty checkouts keep each repo's configured incremental setting. Cargo skips unchanged compilation inputs. Projects using `fastws.build_backend` should keep only packaging inputs in `tool.uv.cache-keys`; Rust source changes are handled by Cargo.
+After `uv sync`, fastws runs `cargo develop` (in mixed Rust/Python projects and `bindings = "bin"` Rust CLI projects without a `package.json`) and `cargo wasm` (in repos declaring `[tool.fastws].wasm-package`) concurrently in one pool of up to one project per CPU by default. Each `cargo wasm` build sets `CARGO_TARGET_DIR` to `<target>/wasm` so it does not contend with native builds on Cargo's target lock. For clean Git checkouts, sync sets `CARGO_INCREMENTAL=0` on `cargo develop` and `cargo wasm` (unless `CARGO_INCREMENTAL` is already set) so `sccache` caches workspace crates; dirty checkouts keep each repo's configured incremental setting. Cargo skips unchanged compilation inputs. Projects using `fastws.build_backend` should keep only packaging inputs in `tool.uv.cache-keys`; Rust source changes are handled by Cargo.
 
-Strictly after `cargo develop` finishes, fastws runs `cargo wasm` in parallel for every repo declaring `[tool.fastws].wasm-package`, so any `post-develop-module` generators have already produced their assets and each generated `wasm/pkg/package.json` exists before JavaScript installation.
+After that build pool finishes, fastws runs any deferred `post-develop-module` generators (and wheel data copies), then re-runs `cargo wasm` once for any wasm package whose generator ran so generated assets and each `wasm/pkg/package.json` are up to date before JavaScript installation.
 
 Fastws then runs `vp install` at the workspace root (driving pnpm underneath). Native pnpm workspaces link local packages whose versions satisfy their consumers' ordinary dependency ranges; consumer manifests need no local paths or special workspace protocol.
 
