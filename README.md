@@ -146,7 +146,7 @@ ws-clone --workers 8
 
 ### `ws-pull`
 
-Pull updates in parallel. A batched GraphQL request checks which GitHub origins have changed and skips unchanged repos. Repos that cannot be checked use a normal pull, including those without `GITHUB_TOKEN`, with a detached HEAD, or with a non-GitHub remote:
+Pull updates in parallel. A batched GraphQL request checks which GitHub origins have changed and skips unchanged repos. For repos off their default branch, the same request checks whether the branch's pull request has merged and prints a warning after pulling. Repos that cannot be checked use a normal pull, including those without `GITHUB_TOKEN`, with a detached HEAD, or with a non-GitHub remote:
 
 ```bash
 ws-pull

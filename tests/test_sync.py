@@ -222,3 +222,15 @@ def test_sync_build_backend():
     ws2 = '[project]\nname = "ws"\n\n[tool.uv]\nno-build-isolation-package = ["a"]\n\n[tool.uv.config-settings-package]\na = { metadata-only = "1" }\n'
     uv = core.tomllib.loads(core.sync_build_backend_toml(ws2, []))['tool']['uv']
     assert uv['no-build-isolation-package'] == [] and 'config-settings-package' not in uv
+
+
+def test_parse_remote_merged_pr():
+    assert core._parse_remote("abc", "main") == ("abc", None)
+    assert core._parse_remote(None, "main") == (None, None)
+    pr = lambda state: {"number": 42, "state": state, "baseRefName": "main"}
+    mk = lambda default, oid, nodes: {"defaultBranchRef": {"name": default} if default else None,
+        "ref": {"target": {"oid": oid}} if oid else None, "pullRequests": {"nodes": nodes}}
+    assert core._parse_remote(mk("main", "abc", [pr("MERGED")]), "main") == ("abc", None)
+    assert core._parse_remote(mk("main", "abc", [pr("OPEN")]), "feat") == ("abc", None)
+    assert core._parse_remote(mk("main", None, [pr("MERGED")]), "feat") == (None, pr("MERGED"))
+    assert core._parse_remote(mk(None, None, [pr("MERGED")]), "feat") == (None, None)

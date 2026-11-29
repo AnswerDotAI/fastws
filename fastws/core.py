@@ -392,14 +392,32 @@ async def _pull_one(d: Path) -> str:
 async def _pull(dirs: list[Path], workers: int = 64):
     async for _, res in parallel_async_gen(_pull_one, dirs, n_workers=workers): print(res)
 
-async def _remote_heads(refs) -> list[str|None]:
-    "Head oid on GitHub for each (owner/name, branch)"
+def _repo_query(gql, spec: str, branch: str, check_pr: bool):
+    if not check_pr: return gql.repo(spec).ref(qualifiedName=f"refs/heads/{branch}").target.oid
+    ref, b = json.dumps(f"refs/heads/{branch}"), json.dumps(branch)
+    return gql.repo(spec)(
+        f'defaultBranchRef {{ name }} ref(qualifiedName: {ref}) {{ target {{ oid }} }} '
+        f'pullRequests(headRefName: {b}, states: [OPEN, MERGED], last: 1) {{ nodes {{ number state baseRefName }} }}')
+
+def _parse_remote(res, branch: str) -> tuple[str|None, dict|None]:
+    "Extract `(remote_oid, merged_pr)` from a `_repo_query` result."
+    if not isinstance(res, dict): return res, None
+    oid = ((res.get("ref") or {}).get("target") or {}).get("oid")
+    default = (res.get("defaultBranchRef") or {}).get("name")
+    nodes = (res.get("pullRequests") or {}).get("nodes") or []
+    pr = nodes[0] if nodes else None
+    merged = pr if default and branch != default and pr and pr.get("state") == "MERGED" else None
+    return oid, merged
+
+async def _remote_heads(refs) -> list[tuple[str|None, dict|None]]:
+    "Return `(head_oid, merged_pr)` on GitHub for each `(owner/name, branch, check_pr)`."
     from ghapi.graphql import GhGql
     gql = GhGql()
-    return await gql.batch(gql.repo(s).ref(qualifiedName=f"refs/heads/{b}").target.oid for s, b in refs)
+    res = await gql.batch(_repo_query(gql, s, b, cp) for s, b, cp in refs)
+    return [_parse_remote(r, b) for (_, b, _), r in zip(refs, res)]
 
-async def _changed_dirs(dirs: list[Path]) -> list[Path]:
-    "Dirs whose GitHub origin has moved past the local tracking ref, plus any that can't be checked"
+async def _changed_dirs(dirs: list[Path]) -> tuple[list[Path], list[tuple[Path, str, int, str]]]:
+    "Dirs whose GitHub origin has moved past the local tracking ref (plus unchecked dirs), and merged-PR warnings."
     async def info(d):
         try:
             g = Git(d, sync=False, raise_exc=True)
@@ -407,15 +425,32 @@ async def _changed_dirs(dirs: list[Path]) -> list[Path]:
             branch = await g.current_branch
             if not spec or not branch: return None
             local = await g.rev_parse(f"origin/{branch}", mute_errors=True, raise_exc=False)
-            return (spec, branch, str(local)) if local else None
+            dref = await g.symbolic_ref("--short", "refs/remotes/origin/HEAD", mute_errors=True, raise_exc=False)
+            default = str(dref).removeprefix("origin/") if dref else ""
+            return (spec, branch, str(local) or None, branch != default)
         except Exception: return None
     infos = [None]*len(dirs)
     async for i, r in parallel_async_gen(info, dirs, n_workers=32): infos[i] = r
     known = [(d, i) for d, i in zip(dirs, infos) if i]
     unknown = [d for d, i in zip(dirs, infos) if not i]
-    if not known: return dirs
-    heads = await _remote_heads([(s, b) for _, (s, b, _) in known])
-    return [d for ((d, (_, _, local)), remote) in zip(known, heads) if remote != local] + unknown
+    if not known: return dirs, []
+    remotes = await _remote_heads([(s, b, cp) for _, (s, b, _, cp) in known])
+    changed, merged = [], []
+    for (d, (_, b, local, _)), (oid, pr) in zip(known, remotes):
+        if pr: merged.append((d, b, pr["number"], pr["baseRefName"]))
+        if (not local or oid != local) and not (pr and oid is None): changed.append(d)
+    return changed + unknown, merged
+
+def _warn_merged(merged):
+    for d, branch, num, base in merged:
+        print(f"⚠️  {d.name}: on '{branch}' (PR #{num} merged into {base})")
+
+async def _pull_changed(dirs: list[Path], workers: int = 64) -> list:
+    merged = []
+    try: dirs, merged = await _changed_dirs(dirs)
+    except Exception: pass
+    await _pull(dirs, workers=workers)
+    return merged
 
 def _prepend_path(env: dict, *dirs: Path):
     cur = env.get("PATH", "").split(os.pathsep) if env.get("PATH") else []
@@ -662,10 +697,7 @@ async def ws_pull(
 ):
     "Pull updates for repos whose GitHub origin has moved (all repos when that can't be checked)."
     _, entries = _ws_entries(workspace, repos_file)
-    dirs = [d for _, d, _ in entries]
-    try: dirs = await _changed_dirs(dirs)
-    except Exception: pass
-    await _pull(dirs, workers)
+    _warn_merged(await _pull_changed([d for _, d, _ in entries], workers))
 
 @call_parse
 async def ws_status(
@@ -1441,58 +1473,56 @@ async def ws_sync(
         if missing_repos := _update_repos_file(repos_path, repos): print(f"Added local repos: {', '.join(missing_repos)}")
         entries = _load_repo_entries(repos_path, root)
         ext_dirs = [d for _,d,_ in entries if d.resolve().parent != root.resolve()]
-        dirs = [d for _,d,_ in entries]
-        try: dirs = await _changed_dirs(dirs)
-        except Exception: pass
-        await _pull(dirs, workers=workers)
+        merged = await _pull_changed([d for _,d,_ in entries], workers=workers)
+        try:
+            if not pyproject_path.exists(): _sync_ws_pyproject(pyproject_path, template_path, [])
+            added_m, removed_m = _sync_ws_members(pyproject_path, root)
+            if added_m: print(f"Workspace members added: {', '.join(added_m)}")
+            if removed_m: print(f"Workspace members removed: {', '.join(removed_m)}")
     
-        if not pyproject_path.exists(): _sync_ws_pyproject(pyproject_path, template_path, [])
-        added_m, removed_m = _sync_ws_members(pyproject_path, root)
-        if added_m: print(f"Workspace members added: {', '.join(added_m)}")
-        if removed_m: print(f"Workspace members removed: {', '.join(removed_m)}")
+            missing_projects = _sync_ws_pyproject(pyproject_path, template_path, _ws_projects(root), _external_projects(root, ext_dirs),
+                _repo_extras(root, entries))
+            if missing_projects: print(f"Added workspace projects: {', '.join(missing_projects)}")
+            projects = _build_projects(root, repos_file)
+            _sync_build_backend(pyproject_path, projects)
     
-        missing_projects = _sync_ws_pyproject(pyproject_path, template_path, _ws_projects(root), _external_projects(root, ext_dirs),
-            _repo_extras(root, entries))
-        if missing_projects: print(f"Added workspace projects: {', '.join(missing_projects)}")
-        projects = _build_projects(root, repos_file)
-        _sync_build_backend(pyproject_path, projects)
+            added_p, removed_p = cargo_setup(root)
+            if added_p: print(f"Cargo patches added: {', '.join(added_p)}")
+            if removed_p: print(f"Cargo patches removed: {', '.join(removed_p)}")
     
-        added_p, removed_p = cargo_setup(root)
-        if added_p: print(f"Cargo patches added: {', '.join(added_p)}")
-        if removed_p: print(f"Cargo patches removed: {', '.join(removed_p)}")
-    
-        wasm_pkgs = _wasm_packages(root, repos_file)
-        js_members = _js_dirs(root, repos_file)
-        if wasm_pkgs: _check_rustup(wasm=True)
-        if js_members: _check_vp()
-        if js_members or any((root/f).exists() for f in ("pnpm-workspace.yaml", "pnpm-workspace.shared.yaml", "package.json.shared")):
-            tc = _vp_toolchain() if js_members else {}
-            added_j, removed_j = _sync_ws_pnpm_workspace(root, js_members, toolchain=tc)
-            _sync_ws_package_json(root, toolchain=tc)
-            if added_j: print(f"JS workspace packages added: {', '.join(added_j)}")
-            if removed_j: print(f"JS workspace packages removed: {', '.join(removed_j)}")
+            wasm_pkgs = _wasm_packages(root, repos_file)
+            js_members = _js_dirs(root, repos_file)
+            if wasm_pkgs: _check_rustup(wasm=True)
+            if js_members: _check_vp()
+            if js_members or any((root/f).exists() for f in ("pnpm-workspace.yaml", "pnpm-workspace.shared.yaml", "package.json.shared")):
+                tc = _vp_toolchain() if js_members else {}
+                added_j, removed_j = _sync_ws_pnpm_workspace(root, js_members, toolchain=tc)
+                _sync_ws_package_json(root, toolchain=tc)
+                if added_j: print(f"JS workspace packages added: {', '.join(added_j)}")
+                if removed_j: print(f"JS workspace packages removed: {', '.join(removed_j)}")
 
-        up = upgrade or _should_upgrade(root)
-        cargo_up = upgrade or _should_upgrade(root, max_age=7*86400, name="fastws-cargo-upgraded")
-        if cargo_up:
-            _rustup_update(root)
-            _cargo_update(root, workers=workers)
-        subprocess.run(["uv", "sync", "-U"] if up else ["uv", "sync"], check=True, cwd=root)
-        _write_pytest_pth(root)
-        from .cargo import develop
-        native = [d.resolve() for _,d in projects if _is_maturin_native(d)]
-        post_js = [d for d in native if _is_bin_with_js(d)]
-        pre_js = [d for d in native if d not in post_js]
-        sync_develop = lambda d: develop(d, env=_sync_cargo_env(d))
-        if pre_js:
-            with ThreadPoolExecutor(max_workers=build_workers) as ex: list(ex.map(sync_develop, pre_js))
-        if wasm_pkgs:
-            with ThreadPoolExecutor(max_workers=build_workers) as ex: list(ex.map(lambda d: _build_wasm(d, env=_sync_cargo_env(d)), wasm_pkgs))
-        if up: _upgrade_stamp(root).touch()
-        if cargo_up: _upgrade_stamp(root, "fastws-cargo-upgraded").touch()
-        if js_members: _sync_js(root, build_workers)
-        if post_js:
-            with ThreadPoolExecutor(max_workers=build_workers) as ex: list(ex.map(sync_develop, post_js))
+            up = upgrade or _should_upgrade(root)
+            cargo_up = upgrade or _should_upgrade(root, max_age=7*86400, name="fastws-cargo-upgraded")
+            if cargo_up:
+                _rustup_update(root)
+                _cargo_update(root, workers=workers)
+            subprocess.run(["uv", "sync", "-U"] if up else ["uv", "sync"], check=True, cwd=root)
+            _write_pytest_pth(root)
+            from .cargo import develop
+            native = [d.resolve() for _,d in projects if _is_maturin_native(d)]
+            post_js = [d for d in native if _is_bin_with_js(d)]
+            pre_js = [d for d in native if d not in post_js]
+            sync_develop = lambda d: develop(d, env=_sync_cargo_env(d))
+            if pre_js:
+                with ThreadPoolExecutor(max_workers=build_workers) as ex: list(ex.map(sync_develop, pre_js))
+            if wasm_pkgs:
+                with ThreadPoolExecutor(max_workers=build_workers) as ex: list(ex.map(lambda d: _build_wasm(d, env=_sync_cargo_env(d)), wasm_pkgs))
+            if up: _upgrade_stamp(root).touch()
+            if cargo_up: _upgrade_stamp(root, "fastws-cargo-upgraded").touch()
+            if js_members: _sync_js(root, build_workers)
+            if post_js:
+                with ThreadPoolExecutor(max_workers=build_workers) as ex: list(ex.map(sync_develop, post_js))
+        finally: _warn_merged(merged)
 
 @call_parse
 async def ws_add(
