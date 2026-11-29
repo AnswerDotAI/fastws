@@ -12,12 +12,12 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from fastcore.parallel import parallel_async, parallel_async_gen
 from fastcore.script import call_parse
 from fastcore.xdg import xdg_cache_home
-from fastcore.xtras import repo_details, write_if_changed
+from fastcore.xtras import dumps_toml, repo_details, write_if_changed
 from fastgit import Git
 from ghapi.core import EMPTY_TREE_SHA, dep_key
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
-import tomllib, tomlkit, yaml
+import tomllib, yaml
 
 def parse_repo_lines(text: str) -> list[str]:
     "Non-empty, non-comment lines from a repos list."
@@ -77,20 +77,8 @@ def _repo_key(repo: str) -> str: return repo.strip().rstrip("/").removesuffix(".
 def _pkg_key(name: str) -> str: return canonicalize_name(name)
 
 def _toml_table(doc, *keys):
-    t = doc
-    for k in keys[:-1]: t = t.setdefault(k, tomlkit.table(is_super_table=True))
-    return t.setdefault(keys[-1], tomlkit.table())
-
-def _toml_inline(d: dict):
-    t = tomlkit.inline_table()
-    t.update(d)
-    return t
-
-def _toml_array(values: list[str]):
-    a = tomlkit.array()
-    for v in values: a.add_line(v)
-    if values: a.add_line(indent="")
-    return a
+    for k in keys: doc = doc.setdefault(k, {})
+    return doc
 
 def _ws_root(workspace: str = "", repos_file: str = "repos.txt", pyproject_file: str = "pyproject.toml",
     template_file: str = "pyproject.tmpl") -> Path:
@@ -194,7 +182,7 @@ def _remove_from_repos_file(repos_path: Path, repo: str) -> bool:
 
 def remove_from_pyproject_toml(text: str, names: list[str], dirs: list[str] = None) -> tuple[str, list[str]]:
     "Remove `names` (deps/sources) and `dirs` (workspace members) from `pyproject.toml` text; return `(updated_text, removed_names)`."
-    doc = tomlkit.parse(text)
+    doc = tomllib.loads(text)
     sources = doc.get("tool", {}).get("uv", {}).get("sources", {})
     deps = list(doc.get("project", {}).get("dependencies", []))
     ws = doc.get("tool", {}).get("uv", {}).get("workspace", {})
@@ -205,9 +193,9 @@ def remove_from_pyproject_toml(text: str, names: list[str], dirs: list[str] = No
     new_members = [m for m in cur_members if m.removeprefix("./") not in drop_dirs]
     if not removed and new_members == cur_members: return text, []
     for k in [k for k in sources if _pkg_key(k) in targets]: del sources[k]
-    if removed: _toml_table(doc, "project")["dependencies"] = _toml_array([d for d in deps if _pkg_key(dep_key(d)) not in targets])
-    if new_members != cur_members: _toml_table(doc, "tool", "uv", "workspace")["members"] = _toml_array(new_members)
-    return tomlkit.dumps(doc), removed
+    if removed: _toml_table(doc, "project")["dependencies"] = [d for d in deps if _pkg_key(dep_key(d)) not in targets]
+    if new_members != cur_members: _toml_table(doc, "tool", "uv", "workspace")["members"] = new_members
+    return dumps_toml(doc), removed
 
 def _remove_from_pyproject(pyproject_path: Path, names: list[str], dirs: list[str] = None) -> list[str]:
     if not pyproject_path.exists(): return []
@@ -253,7 +241,7 @@ def _valid_project_dir(d: Path) -> bool: return (d/"pyproject.toml").exists() an
 
 def sync_ws_members_toml(text: str, candidates: list[str]) -> tuple[str, list[str], list[str]]:
     "Regenerate explicit `tool.uv.workspace.members` in `pyproject.toml` text from valid `candidates`, respecting `[tool.fastws].exclude`."
-    doc = tomlkit.parse(text)
+    doc = tomllib.loads(text)
     ws = doc.get("tool", {}).get("uv", {}).get("workspace", {})
     cur = list(ws.get("members") or [])
     exclude = [e for e in doc.get("tool", {}).get("fastws", {}).get("exclude", []) if isinstance(e, str)]
@@ -263,9 +251,9 @@ def sync_ws_members_toml(text: str, candidates: list[str]) -> tuple[str, list[st
     stale_ex = not any(any(c in m for c in "*?[") for m in new) and "exclude" in ws
     if new == cur and not stale_ex: return text, [], []
     ws_tbl = _toml_table(doc, "tool", "uv", "workspace")
-    ws_tbl["members"] = _toml_array(new)
+    ws_tbl["members"] = new
     if stale_ex: del ws_tbl["exclude"]
-    return tomlkit.dumps(doc), *_entry_changes(cur, new)
+    return dumps_toml(doc), *_entry_changes(cur, new)
 
 def _sync_ws_members(pyproject_path: Path, root: Path) -> tuple[list[str], list[str]]:
     "Regenerate explicit `tool.uv.workspace.members` from valid top-level Python projects, respecting `[tool.fastws].exclude`."
@@ -293,15 +281,15 @@ members = []
 def sync_ws_pyproject_toml(text: str, projects: list[str], externals: list[tuple] = None,
     extras: dict[str, set] = None) -> tuple[str, list[str]]:
     "Update workspace `pyproject.toml` text with `projects`, `externals`, and `extras`; return `(updated_text, added)`."
-    doc = tomlkit.parse(text)
+    doc = tomllib.loads(text)
     sources = doc.get("tool", {}).get("uv", {}).get("sources", {})
     source_keys = {_pkg_key(proj) for proj in sources}
     missing = [proj for proj in projects if _pkg_key(proj) not in source_keys]
     ext_missing = [(n,p) for n,p in (externals or []) if _pkg_key(n) not in source_keys]
     if missing or ext_missing:
         src_tbl = _toml_table(doc, "tool", "uv", "sources")
-        for proj in missing: src_tbl[proj] = _toml_inline({"workspace": True})
-        for n,p in ext_missing: src_tbl[n] = _toml_inline({"path": p, "editable": True})
+        for proj in missing: src_tbl[proj] = {"workspace": True}
+        for n,p in ext_missing: src_tbl[n] = {"path": p, "editable": True}
     cur_deps = list(doc.get("project", {}).get("dependencies", []))
     deps = list(cur_deps)
     dep_keys = {_pkg_key(dep_key(dep)) for dep in deps}
@@ -315,8 +303,9 @@ def sync_ws_pyproject_toml(text: str, projects: list[str], externals: list[tuple
         if {canonicalize_name(e) for e in req.extras} == extras[key]: continue
         req.extras = extras[key]
         deps[i] = str(req)
-    if deps != cur_deps: _toml_table(doc, "project")["dependencies"] = _toml_array(deps)
-    return tomlkit.dumps(doc), missing + [n for n,_ in ext_missing]
+    if not (missing or ext_missing) and deps == cur_deps: return text, []
+    if deps != cur_deps: _toml_table(doc, "project")["dependencies"] = deps
+    return dumps_toml(doc), missing + [n for n,_ in ext_missing]
 
 def _sync_ws_pyproject(pyproject_path: Path, template_path: Path, projects: list[str], externals: list[tuple] = None,
     extras: dict[str, set] = None) -> list[str]:
@@ -330,7 +319,7 @@ def _sync_ws_pyproject(pyproject_path: Path, template_path: Path, projects: list
 def sync_build_backend_toml(text: str, packages: list[str]) -> str:
     "Update uv's build-isolation and metadata-only settings in `pyproject.toml` text for `packages` using `fastws.build_backend`."
     from .build_backend import METADATA_ONLY
-    doc = tomlkit.parse(text)
+    doc = tomllib.loads(text)
     packages = sorted(set(packages))
     uv = doc.get('tool', {}).get('uv', {})
     cur_iso = list(uv.get('no-build-isolation-package', []))
@@ -345,14 +334,11 @@ def sync_build_backend_toml(text: str, packages: list[str]) -> str:
         elif merged: new_cfg[pkg] = merged
     for pkg in packages: new_cfg.setdefault(pkg, {METADATA_ONLY: '1'})
     if packages == cur_iso and new_cfg == cur_cfg: return text
-    if packages != cur_iso: _toml_table(doc, 'tool', 'uv')['no-build-isolation-package'] = _toml_array(packages)
+    if packages != cur_iso: _toml_table(doc, 'tool', 'uv')['no-build-isolation-package'] = packages
     if new_cfg != cur_cfg:
-        if new_cfg:
-            tbl = tomlkit.table()
-            for pkg in sorted(new_cfg): tbl[pkg] = _toml_inline(new_cfg[pkg])
-            _toml_table(doc, 'tool', 'uv')['config-settings-package'] = tbl
+        if new_cfg: _toml_table(doc, 'tool', 'uv')['config-settings-package'] = {pkg: new_cfg[pkg] for pkg in sorted(new_cfg)}
         elif 'config-settings-package' in doc.get('tool', {}).get('uv', {}): del doc['tool']['uv']['config-settings-package']
-    return tomlkit.dumps(doc)
+    return dumps_toml(doc)
 
 def _sync_build_backend(pyproject_path: Path, projects: list[tuple]):
     "Regenerate uv's build-isolation and metadata-only config settings for projects using the fastws backend."
@@ -510,7 +496,7 @@ def ws_setup(
         env = dict(os.environ, VIRTUAL_ENV=str(venv), UV_PROJECT_ENVIRONMENT=str(venv),
             UV_PROJECT=str(root), UV_WORKING_DIR=str(root), PATH=f'{bindir}{os.pathsep}{os.environ["PATH"]}')
         subprocess.run(['uv', 'venv', '--python', python, str(venv)], cwd=root, env=env, check=True)
-        subprocess.run(['uv', 'pip', 'install', '--python', str(bindir/'python'), 'fastws-cli>=0.0.14'], cwd=root, env=env, check=True)
+        subprocess.run(['uv', 'pip', 'install', '--no-config', '--python', str(bindir/'python'), 'fastws-cli>=0.0.14'], cwd=root, env=env, check=True)
         clone = [str(bindir/'ws-clone'), '--repos-file', repos_file]
         if workers: clone += ['--workers', str(workers)]
         subprocess.run(clone, cwd=root, env=env, check=True)
@@ -996,7 +982,7 @@ def sync_cargo_patches_toml(text: str, desired: dict, root: Path, config_dir: Pa
     "Update Cargo `config.toml` text with `desired` local patches, preserving foreign entries; return `(updated_text, added, removed)`."
     root = root.resolve()
     cfg_dir = (config_dir or root/".cargo").resolve()
-    doc = tomlkit.parse(text) if text else tomlkit.document()
+    doc = tomllib.loads(text) if text else {}
     old = {u: dict(e) for u, e in doc.get("patch", {}).items() if isinstance(e, dict)}
     if root_dir or 'root-dir' in doc.get('unstable', {}): _toml_table(doc, 'unstable')['root-dir'] = str(root)
     if "quiet" not in doc.get("term", {}): _toml_table(doc, "term")["quiet"] = True
@@ -1011,15 +997,9 @@ def sync_cargo_patches_toml(text: str, desired: dict, root: Path, config_dir: Pa
         cur = tables.setdefault(url, {})
         for name, path in entries.items(): cur.setdefault(name, {"path": path})
     tables = {u: e for u, e in tables.items() if e}
-    if tables:
-        patch = tomlkit.table(is_super_table=True)
-        for url, entries in tables.items():
-            t = tomlkit.table()
-            for name, spec in sorted(entries.items()): t[name] = _toml_inline(spec) if isinstance(spec, dict) else spec
-            patch[url] = t
-        doc["patch"] = patch
+    if tables: doc["patch"] = {u: {n: entries[n] for n in sorted(entries)} for u, entries in tables.items()}
     elif "patch" in doc: del doc["patch"]
-    rendered = tomlkit.dumps(doc)
+    rendered = dumps_toml(doc)
     if rendered == text: return rendered, [], []
     before = {n for entries in old.values() for n in entries}
     after = {n for entries in tables.values() for n in entries}
@@ -1029,12 +1009,7 @@ def sync_cargo_patches_toml(text: str, desired: dict, root: Path, config_dir: Pa
 def _sync_cargo_patches(root: Path, root_dir=False) -> tuple[list[str], list[str]]:
     """Regenerate workspace Cargo patches, default to quiet output, and return (added, removed).
 
-    A local crate gets a `[patch.crates-io]` entry only where some local manifest requires it from crates.io
-    (`_registry_requirements`); Cargo uses no other patch. A member's git dep on a local crate gets an entry under
-    that URL. Builds anywhere under `root` then use the checkouts: the cargo analog of editable installs. Only
-    entries whose path is inside `root` are managed; entries pointing elsewhere (and any other config sections) are
-    kept as-is, and a kept entry wins over a generated one of the same name. An enabled `[unstable] root-dir`
-    follows the actual root; `root_dir` enables it."""
+    A local crate gets a `[patch.crates-io]` entry only where some local manifest requires it from crates.io (`_registry_requirements`); Cargo uses no other patch. A member's git dep on a local crate gets an entry under that URL. Builds anywhere under `root` then use the checkouts: the cargo analog of editable installs. Only entries whose path is inside `root` are managed; entries pointing elsewhere (and any other config sections) are kept as-is, and a kept entry wins over a generated one of the same name. An enabled `[unstable] root-dir` follows the actual root; `root_dir` enables it."""
     root = root.resolve()
     crates = {pkg["name"]: d for pkg, d in _local_crates(root)}
     desired = {"crates-io": {name: str(d) for name, d in crates.items() if name in _registry_requirements(root)}}
@@ -1100,7 +1075,7 @@ def _sccache_uses_s3(root: Path) -> bool:
 
 def _render_sccache_config(root: Path, spec: dict, content: str) -> str:
     "Return sccache TOML config with `root` in `basedirs`, multilevel `disk`+`s3`, and `[cache.s3]` from `spec`."
-    doc = tomlkit.parse(content) if content else tomlkit.document()
+    doc = tomllib.loads(content) if content else {}
     basedirs = list(doc.get("basedirs", []))
     ws_str = str(root.resolve())
     if ws_str not in basedirs: basedirs.append(ws_str)
@@ -1118,7 +1093,7 @@ def _render_sccache_config(root: Path, spec: dict, content: str) -> str:
     if spec["rw_mode"]: s3["rw_mode"] = spec["rw_mode"]
     elif not spec["access_key"]: s3["rw_mode"] = "READ_ONLY"
     s3["no_credentials"] = not spec["access_key"]
-    return tomlkit.dumps(doc).strip() + "\n"
+    return dumps_toml(doc)
 
 def _sccache_r2_needs_setup(root: Path) -> bool:
     url = os.environ.get("SCCACHE_R2", "").strip()
@@ -1149,7 +1124,7 @@ def _sync_sccache_config(root: Path) -> bool:
 def _sync_cargo_wrapper(root: Path, env: dict = None):
     "Configure Cargo's `rustc-wrapper` for `sccache` (with workspace `SCCACHE_CONF`, R2 profile, and optional Linux `flock` timing lock)."
     config, script, legacy = root/".cargo"/"config.toml", root/".cargo"/"rustc-wrapper", root/".cargo"/"rustc-lock"
-    doc = tomlkit.parse(config.read_text()) if config.exists() else tomlkit.document()
+    doc = tomllib.loads(config.read_text()) if config.exists() else {}
     current = doc.get("build", {}).get("rustc-wrapper")
     path_env = (env or os.environ).get("PATH")
     if not (sccache := shutil.which("sccache", path=path_env)):
@@ -1162,7 +1137,7 @@ def _sync_cargo_wrapper(root: Path, env: dict = None):
     if not sccache:
         if managed:
             del doc["build"]["rustc-wrapper"]
-            write_if_changed(config, tomlkit.dumps(doc))
+            write_if_changed(config, dumps_toml(doc))
         return
     conf = _sccache_config_path(root)
     use_conf, use_profile = conf.exists(), _sccache_uses_s3(root) and _has_aws_profile()
@@ -1184,7 +1159,7 @@ def _sync_cargo_wrapper(root: Path, env: dict = None):
     if current == wrapper: return
     _toml_table(doc, "build")["rustc-wrapper"] = wrapper
     config.parent.mkdir(exist_ok=True)
-    write_if_changed(config, tomlkit.dumps(doc))
+    write_if_changed(config, dumps_toml(doc))
 
 def _cargo_dep_tables(data, every=False):
     "A manifest's dependency and build-dependency tables, top-level and per target; with `every`, its dev-dependency tables and `[workspace.dependencies]` too"
