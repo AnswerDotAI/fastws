@@ -6,17 +6,12 @@ import json, sys
 from datetime import datetime, timedelta, timezone
 from subprocess import CalledProcessError
 
-from aidialog.msg_parts import Text, mk_msg
 from fastcore.parallel import parallel_async_gen
 from fastcore.script import call_parse
 from fastcore.xtras import atomic_save
 from fastgit import Git
-from fastllm.acomplete import acomplete
-from fastllm.types import sonn
 from ghapi.core import EMPTY_TREE_SHA, GhApi
 from ghapi.page import paged
-from rich.console import Console
-from rich.markdown import Markdown
 
 from .core import _load_repo_entries, _resolve_path, _ws_root
 
@@ -82,6 +77,8 @@ async def _repo_news(entry, since, until, commits, model, max_chars):
     if not evidence: return ''
     if len(evidence) > max_chars:
         raise ValueError(f'{len(evidence):,} input characters exceeds --max-chars {max_chars:,}; narrow the date window or use Git attributes')
+    from aidialog.msg_parts import Text, mk_msg
+    from fastllm.acomplete import acomplete
     res = await acomplete([mk_msg(f'Project: {repo}\n\n{evidence}')], model, system=_prompt, max_tokens=2048)
     if res.finish_reason in ('length', 'max_tokens'): raise ValueError('Summary exceeded the output token limit')
     summary = '\n'.join(p.text for p in res.message.content if isinstance(p, Text)).strip()
@@ -99,13 +96,17 @@ async def ws_news(
     until: str = '',  # End date or ISO timestamp (default: now)
     since_last: bool = False,  # Read and advance this mode's per-repo checkpoints
     commits: bool = False,  # Summarize default-branch snapshots instead of releases
-    model: str = sonn,  # fastllm model name, optionally prefixed by vendor
+    model: str = '',  # fastllm model name, optionally prefixed by vendor (default: fastllm.types.sonn)
     workers: int = 8,  # Maximum concurrent repos and model requests
     max_chars: int = 160_000,  # Maximum evidence characters per repo; larger inputs fail without advancing
     workspace: str = '',  # Workspace root (default: active venv's parent, else cwd)
     repos_file: str = 'repos.txt',  # Shared repo list, also reading its -local counterpart
 ):
     "Summarize workspace news as terminal Markdown, or raw Markdown when redirected."
+    from fastllm.types import sonn
+    from rich.console import Console
+    from rich.markdown import Markdown
+    model = model or sonn
     if since_last and (since or until): raise SystemExit('--since-last cannot be combined with --since or --until')
     if days <= 0 or workers <= 0 or max_chars <= 0: raise SystemExit('--days, --workers and --max-chars must be positive')
     started = datetime.now(timezone.utc)
