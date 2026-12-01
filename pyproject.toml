@@ -59,7 +59,7 @@ Homepage = "https://github.com/AnswerDotAI/fastws"
 
 Documentation = "https://AnswerDotAI.github.io/fastws/"
 
-[project.entry-points.nbdev]
+[project.entry-points.fastship]
 fastws = "fastws._modidx:d"
 
 [tool.setuptools.dynamic]

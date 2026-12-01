@@ -113,7 +113,7 @@ def _ws_cfg(root: Path):
     try: data = pyproject.read_toml()
     except tomllib.TOMLDecodeError: return ["./*"], []
     ws = data.get("tool", {}).get("uv", {}).get("workspace", {})
-    members = ws.get("members") or ["./*"]
+    members = ws["members"] if "members" in ws else ["./*"]
     exclude = ws.get("exclude") or []
     return members, exclude
 
@@ -135,7 +135,8 @@ def _project_dirs(root: Path, manifest="", members=("*",), exclude=()) -> list[P
 
 def _ws_dirs(root: Path) -> list[Path]:
     members, exclude = _ws_cfg(root)
-    return [d for d in _project_dirs(root, exclude=exclude) if not d.name.startswith(".") and any(_matches_ws(d.name, o) for o in members)]
+    return [d for d in _project_dirs(root, members=members, exclude=exclude)
+        if not any(p.startswith(".") and p not in (".", "..") for p in Path(os.path.relpath(d, root)).parts)]
 
 def _root_git_dirs(root: Path) -> list[Path]:
     "Every git checkout directly under `root`, whatever the uv workspace config; `_`-prefixed dirs are private"
@@ -283,11 +284,24 @@ members = []
 ''')
     return True
 
+def _is_stale_source(key: str, spec, proj_keys: set[str], ext_by_path: dict[str, str]) -> bool:
+    if not isinstance(spec, dict): return False
+    if spec.get("workspace"): return _pkg_key(key) not in proj_keys
+    p = spec.get("path")
+    return isinstance(p, str) and (norm := os.path.normpath(p)) in ext_by_path and _pkg_key(key) != ext_by_path[norm]
+
 def sync_ws_pyproject_toml(text: str, projects: list[str], externals: list[tuple] = None,
-    extras: dict[str, set] = None) -> tuple[str, list[str]]:
-    "Update workspace `pyproject.toml` text with `projects`, `externals`, and `extras`; return `(updated_text, added)`."
+    extras: dict[str, set] = None) -> tuple[str, list[str], list[str]]:
+    "Update workspace `pyproject.toml` text with `projects`, `externals`, and `extras`; return `(updated_text, added, removed)`."
     doc = tomllib.loads(text)
     sources = doc.get("tool", {}).get("uv", {}).get("sources", {})
+    proj_keys = {_pkg_key(p) for p in projects}
+    ext_by_path = {os.path.normpath(p): _pkg_key(n) for n, p in (externals or [])}
+    active_keys = proj_keys | set(ext_by_path.values())
+    stale = [k for k, spec in sources.items() if _is_stale_source(k, spec, proj_keys, ext_by_path)]
+    for k in stale: del sources[k]
+    removed = [k for k in stale if _pkg_key(k) not in active_keys]
+    removed_keys = {_pkg_key(k) for k in removed}
     source_keys = {_pkg_key(proj) for proj in sources}
     missing = [proj for proj in projects if _pkg_key(proj) not in source_keys]
     ext_missing = [(n,p) for n,p in (externals or []) if _pkg_key(n) not in source_keys]
@@ -296,7 +310,7 @@ def sync_ws_pyproject_toml(text: str, projects: list[str], externals: list[tuple
         for proj in missing: src_tbl[proj] = {"workspace": True}
         for n,p in ext_missing: src_tbl[n] = {"path": p, "editable": True}
     cur_deps = list(doc.get("project", {}).get("dependencies", []))
-    deps = list(cur_deps)
+    deps = [dep for dep in cur_deps if _pkg_key(dep_key(dep)) not in removed_keys]
     dep_keys = {_pkg_key(dep_key(dep)) for dep in deps}
     for proj in projects + [n for n,_ in (externals or [])]:
         if _pkg_key(proj) in dep_keys: continue
@@ -308,18 +322,21 @@ def sync_ws_pyproject_toml(text: str, projects: list[str], externals: list[tuple
         if {canonicalize_name(e) for e in req.extras} == extras[key]: continue
         req.extras = extras[key]
         deps[i] = str(req)
-    if not (missing or ext_missing) and deps == cur_deps: return text, []
+    if not (stale or missing or ext_missing) and deps == cur_deps: return text, [], []
     if deps != cur_deps: _toml_table(doc, "project")["dependencies"] = deps
-    return dumps_toml(doc), missing + [n for n,_ in ext_missing]
+    return dumps_toml(doc), missing + [n for n,_ in ext_missing], removed
+
+def _ensure_ws_pyproject(pyproject_path: Path, template_path: Path):
+    if pyproject_path.exists(): return
+    if template_path.exists(): shutil.copyfile(template_path, pyproject_path)
+    else: _init_ws_pyproject(pyproject_path)
 
 def _sync_ws_pyproject(pyproject_path: Path, template_path: Path, projects: list[str], externals: list[tuple] = None,
-    extras: dict[str, set] = None) -> list[str]:
-    if not pyproject_path.exists():
-        if template_path.exists(): shutil.copyfile(template_path, pyproject_path)
-        else: _init_ws_pyproject(pyproject_path)
-    updated, added = sync_ws_pyproject_toml(pyproject_path.read_text(), projects, externals=externals, extras=extras)
+    extras: dict[str, set] = None) -> tuple[list[str], list[str]]:
+    _ensure_ws_pyproject(pyproject_path, template_path)
+    updated, added, removed = sync_ws_pyproject_toml(pyproject_path.read_text(), projects, externals=externals, extras=extras)
     write_if_changed(pyproject_path, updated)
-    return added
+    return added, removed
 
 def sync_build_backend_toml(text: str, packages: list[str]) -> str:
     "Update uv's build-isolation and metadata-only settings in `pyproject.toml` text for `packages` using `fastws.build_backend`."
@@ -1429,14 +1446,15 @@ async def ws_sync(
         ext_dirs = [d for _,d,_ in entries if d.resolve().parent != root.resolve()]
         merged = await _pull_changed([d for _,d,_ in entries], workers=workers)
         try:
-            if not pyproject_path.exists(): _sync_ws_pyproject(pyproject_path, template_path, [])
+            _ensure_ws_pyproject(pyproject_path, template_path)
             added_m, removed_m = _sync_ws_members(pyproject_path, root)
             if added_m: print(f"Workspace members added: {', '.join(added_m)}")
             if removed_m: print(f"Workspace members removed: {', '.join(removed_m)}")
-    
-            missing_projects = _sync_ws_pyproject(pyproject_path, template_path, _ws_projects(root), _external_projects(root, ext_dirs),
+
+            added_proj, removed_proj = _sync_ws_pyproject(pyproject_path, template_path, _ws_projects(root), _external_projects(root, ext_dirs),
                 _repo_extras(root, entries))
-            if missing_projects: print(f"Added workspace projects: {', '.join(missing_projects)}")
+            if added_proj: print(f"Added workspace projects: {', '.join(added_proj)}")
+            if removed_proj: print(f"Removed workspace projects: {', '.join(removed_proj)}")
             projects = _build_projects(root, repos_file)
             _sync_build_backend(pyproject_path, projects)
     

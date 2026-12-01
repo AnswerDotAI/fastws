@@ -78,13 +78,33 @@ dependencies = ['My_Pkg[old]>=1; python_version >= "3.10"', "other[keep]"]
 My_Pkg = { path = "../somewhere", editable = true }
 '''
     for extras in ({'dev', 'test'}, set()):
-        text, _ = core.sync_ws_pyproject_toml(text, ['my-pkg'], extras={'my-pkg': extras})
+        text, _, removed = core.sync_ws_pyproject_toml(text, ['my-pkg'], extras={'my-pkg': extras})
+        assert removed == []
         data = core.tomllib.loads(text)
         dep, other = data['project']['dependencies']
         req = core.Requirement(dep)
         assert req.extras == extras and str(req.specifier) == '>=1' and str(req.marker) == 'python_version >= "3.10"'
         assert other == 'other[keep]' and len(data['project']['dependencies']) == 2
         assert data['tool']['uv']['sources'] == {'My_Pkg': {'path': '../somewhere', 'editable': True}}
+
+
+def test_sync_ws_pyproject_prunes_stale_and_renamed_sources():
+    text = '''[project]
+name = "ws"
+dependencies = ["solvecdp[dev]", "oldext", "moved>=1", "pytest>=8", "custom"]
+[tool.uv.sources]
+solvecdp = { workspace = true }
+oldext = { path = "../ext/pkg", editable = true }
+moved = { workspace = true }
+custom = { git = "https://example.com/custom.git" }'''
+    exts = [('newext', '../ext/pkg'), ('moved', '../moved')]
+    updated, added, removed = core.sync_ws_pyproject_toml(text, ['solvelink'], externals=exts)
+    assert added == ['solvelink', 'newext', 'moved'] and removed == ['solvecdp', 'oldext']
+    data = core.tomllib.loads(updated)
+    assert data['project']['dependencies'] == ['moved>=1', 'pytest>=8', 'custom', 'solvelink', 'newext']
+    assert data['tool']['uv']['sources'] == dict(custom=dict(git='https://example.com/custom.git'),
+        solvelink=dict(workspace=True), newext=dict(path='../ext/pkg', editable=True), moved=dict(path='../moved', editable=True))
+    assert core.sync_ws_pyproject_toml(updated, ['solvelink'], externals=exts) == (updated, [], [])
 
 @pytest.mark.skipif(os.name == 'nt', reason='Unix shell wrapper test')
 def test_rustc_wrapper_preserves_custom_and_migrates_legacy(tmp_path):
