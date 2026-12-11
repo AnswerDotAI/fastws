@@ -1415,7 +1415,7 @@ def _build_js(root: Path, build_workers: int, *, dirs: list[Path] = None):
 
 def _sync_js(root: Path, build_workers: int):
     "Install the workspace with Vite+ and run topological JavaScript builds."
-    _run_quiet(["vp", "install", "--silent"], root)
+    _run_quiet(["vp", "install"], root)
     _build_js(root, build_workers)
 
 """## Syncing and membership"""
