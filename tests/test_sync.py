@@ -258,3 +258,32 @@ def test_parse_remote_merged_pr():
     assert core._parse_remote(mk("main", "abc", [pr("OPEN")]), "feat") == ("abc", None)
     assert core._parse_remote(mk("main", None, [pr("MERGED")]), "feat") == (None, pr("MERGED"))
     assert core._parse_remote(mk(None, None, [pr("MERGED")]), "feat") == (None, None)
+
+@pytest.mark.asyncio
+async def test_repo_sync_info_behind_and_ahead(tmp_path):
+    bare, d, other = tmp_path/'origin.git', tmp_path/'repo', tmp_path/'other'
+    g = mk_repo(d, origin=bare)
+    Git(tmp_path, raise_exc=True).clone(str(bare), str(other))
+    go = Git(other, raise_exc=True)
+    g.remote('set-url', 'origin', 'git@github.com:org/repo.git')
+    def push_remote(txt):
+        (other/'f.txt').write_text(txt)
+        go.add('.')
+        go.commit(m=txt)
+        go.push('origin', 'main')
+        g.fetch(str(bare), 'refs/heads/main:refs/remotes/origin/main')
+
+    spec, br, oid, behind, _ = await core._repo_sync_info(d)
+    assert (spec, br, behind) == ('org/repo', 'main', False)
+    push_remote('r1')
+    _, _, oid2, behind, _ = await core._repo_sync_info(d)
+    assert oid2 != oid and behind is True
+    g.merge('--ff-only', 'origin/main')
+    (d/'local.txt').write_text('l1')
+    g.add('.')
+    g.commit(m='l1')
+    assert (await core._repo_sync_info(d))[3] is False
+    push_remote('r2')
+    assert (await core._repo_sync_info(d))[3] is True
+    g.checkout('-b', 'unpushed')
+    assert (await core._repo_sync_info(d))[2:4] == (None, False)
