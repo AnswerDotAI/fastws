@@ -1,6 +1,6 @@
 """Check which workspace repos have commits since their newest release.
 
-Repos without GitHub releases report `None`. Commit messages matching `DEFAULT_SKIP`, `[tool.fastws].release_skip`, or `skip` are ignored; GitHub API failures per repo are captured inside `ReleaseReport`.
+Repos without GitHub releases report `None`. Commit messages matching `DEFAULT_SKIP`, `fastws.toml` `release_skip`, or `skip` are ignored; GitHub API failures per repo are captured inside `ReleaseReport`.
 """
 # - order: 3
 # - title: Checking unreleased commits
@@ -42,7 +42,7 @@ async def check_releases(
 )->ReleaseReport: # Rows of `(repo, pending)` across the selected workspace repos
     """Check workspace repos for unreleased commits.
 
-    Passing `project` (or running inside a member checkout) restricts the check to that package's transitive dependency closure, or to the package itself with `nodeps=True`. Repos listed in `[tool.fastws].release_exclude` are skipped.
+    Passing `project` (or running inside a member checkout) restricts the check to that package's transitive dependency closure, or to the package itself with `nodeps=True`. Repos listed in `fastws.toml` `release_exclude` (or `[tool.fastws].release_exclude`) are skipped.
     """
     root = _ws_root(workspace)
     repos = [r for r,_,_ in _load_repo_entries(_resolve_path(root, repos_file), root)]
@@ -61,7 +61,7 @@ async def check_releases(
     return ReleaseReport(zip([r.split("/")[-1] for r in repos], res))
 
 def _skip_pats(skip=None, root: Path|None = None) -> list[re.Pattern]:
-    "Compiled skip patterns: defaults + `[tool.fastws].release_skip` from the workspace pyproject + `skip`."
+    "Compiled skip patterns: defaults + `[tool.fastws].release_skip` from the workspace `fastws.toml` (or `pyproject.toml`) + `skip`."
     pats = list(DEFAULT_SKIP)
     pats += _fastws_cfg(root or _ws_root()).get("release_skip", [])
     pats += [skip] if isinstance(skip, str) else list(skip or [])

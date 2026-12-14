@@ -107,7 +107,7 @@ def build(
     for flag, active in [('all-features', all_features), ('no-default-features', no_default_features)]:
         if active or cfg.get(flag): cmd.append('--' + flag)
     extra, maturin_env = _maturin_flags(target, base_env) if for_maturin else ([], None)
-    cmd, env = _cargo_command(*cmd, *extra, env=maturin_env or env)
+    cmd, env = _cargo_command(*cmd, *extra, env=maturin_env or env, root=root)
     result = subprocess.run(cmd, cwd=root, stdout=subprocess.PIPE, text=True, env=env)
     if log := env.get('FASTWS_CARGO_LOG'):
         with Path(log).expanduser().open('a') as capture: capture.write(result.stdout)
@@ -150,7 +150,7 @@ def cargo(
     env:dict=None, # Extra environment variables for the Cargo subprocess
 )->str: # Standard output from Cargo
     "Run Cargo in the project and return its standard output."
-    cmd, env = _cargo_command(*args, env=env)
+    cmd, env = _cargo_command(*args, env=env, root=Path(root).expanduser())
     return subprocess.run(cmd, cwd=Path(root).expanduser(), env=env, text=True, capture_output=True, check=True).stdout
 
 
@@ -170,11 +170,11 @@ def _dev_profile(root):
     return settings(root).get('fastws', {}).get('dev-profile', 'release') if (root/'pyproject.toml').exists() else 'release'
 
 
-def _cargo_command(*args, env=None):
+def _cargo_command(*args, env=None, root=None):
     "One Cargo and optional shared target path for every fastws Cargo call."
     from .core import _fastws_cfg, _ws_root
     environment = os.environ | (env or {})
-    workspace = _ws_root()
+    workspace = _ws_root(start=root)
     cfg = _fastws_cfg(workspace)
     configured = cfg.get('cargo')
     executable = str(workspace/Path(configured).expanduser()) if configured else 'cargo'

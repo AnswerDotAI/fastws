@@ -15,7 +15,7 @@ pip install fastws-cli
 With uv, Git, and GitHub SSH access configured, bootstrap the public Answer.AI workspace in a new directory:
 
 ```bash
-uvx --from 'fastws-cli>=0.0.14' ws-setup AnswerDotAI/aai-ws ~/aai-ws
+uvx --from 'fastws-cli>=0.0.45' ws-setup AnswerDotAI/aai-ws ~/aai-ws
 ```
 
 Substitute your team's workspace repo or your own fork. For the private Answer.AI workspace, use `AnswerDotAI/private-ws`. `ws-setup` creates the environment, installs fastws, syncs the workspace, and prints how to activate it. The public baseline also needs Rust and native build tools for its source checkouts. Continue with `aai-coding/SETUP.md` to configure the coding harness.
@@ -50,7 +50,7 @@ AnswerDotAI/shell_sage
 AnswerDotAI/fastws
 ```
 
-For a repo outside the workspace root, put its checkout location after the name. Paths can use `~`. Every command uses that location. `ws-sync` editable-installs the repo root if it contains a `pyproject.toml`; otherwise it checks the immediate subdirectories for Python projects. An external repo can therefore contain several packages alongside non-Python content:
+For a repo outside the workspace root, put its checkout location after the name. Paths can use `~`. For example:
 
 ```
 AnswerDotAI/fastcore
@@ -64,33 +64,31 @@ AnswerDotAI/fastws[dev]
 owner/repo[dev,test] ~/somewhere
 ```
 
-These select `[project.optional-dependencies]`, not `[dependency-groups]`. Sync uses the package name from `pyproject.toml`, so `AnswerDotAI/fastws[dev]` installs `fastws-cli[dev]` editably. For a checkout containing several discovered Python packages, the selection applies to each. uv handles the extras and their dependencies.
+These select `[project.optional-dependencies]`, not `[dependency-groups]`. Sync passes each project path with its selected extras directly to the editable installer (`-e path[dev,test]`).
 
-Extras from duplicate entries in `repos.txt` and `repos-local.txt` are combined. For example, a personal `AnswerDotAI/fastws[dev]` entry adds development extras to a shared `AnswerDotAI/fastws` entry. The lists are authoritative for those packages' extras: each sync updates existing workspace dependencies, including removing extras no longer selected. Put personal extra selections in `repos-local.txt`, not the generated `pyproject.toml`. Existing version constraints, markers, sources, and unrelated dependencies are preserved.
+Extras from duplicate entries in `repos.txt` and `repos-local.txt` are combined. For example, a personal `AnswerDotAI/fastws[dev]` entry adds development extras to a shared `AnswerDotAI/fastws` entry. Put personal extra selections in `repos-local.txt`.
 
 ### Shared baseline and personal additions
 
-Keep `repos.txt` tracked in the workspace Git repo. Put personal additions in a gitignored `repos-local.txt`, using the same format. Every command reads both lists. `ws-add` and automatic discovery append only to the local list. Edit the shared list deliberately when changing the team's baseline. Duplicate repo names are matched case-insensitively. Conflicting explicit locations, or two different repos targeting the same directory, cause errors.
+Keep `repos.txt` tracked in the workspace Git repo. Put personal additions in a gitignored `repos-local.txt`, using the same format. `ws-add` registers a repo in the local list. `ws-sync` reads both lists and never registers checkouts automatically. Edit the shared list deliberately when changing the team's baseline. Duplicate repo names are matched case-insensitively. Conflicting explicit locations, or two different repos targeting the same directory, cause errors.
 
-`--repos-file myrepos.txt` uses `myrepos-local.txt` alongside it. Either list may be absent. Removing a repo from the baseline does not delete its checkout. The next sync discovers an existing root checkout as a personal addition unless `[tool.fastws].exclude` matches its path. External checkouts also remain on disk; add them to the local list to keep managing them.
+`--repos-file myrepos.txt` uses `myrepos-local.txt` alongside it. Either list may be absent. Removing a repo from the baseline leaves its checkout and any editable install in place. To keep syncing it, use `ws-add` with the checkout path.
 
-The workspace `pyproject.toml` is local generated state. `ws-sync` creates it from the tracked `pyproject.tmpl` when available, or generates a minimal one, then maintains it while preserving personal settings except for the managed repo extras, workspace exclusions, build-isolation list, and `metadata-only` backend config settings. The template supplies starting defaults only: later template edits do not overwrite existing configuration. Ignore these files in the workspace repo (not in its member repos):
+fastws does not generate a root `pyproject.toml` or `uv.lock`. Put optional workspace settings (`exclude`, `release_exclude`, `release_skip`, `cargo`, `cargo-target-dir`, `timing-lock`) in `fastws.toml` at the workspace root (legacy `[tool.fastws]` in `pyproject.toml` is still read as a fallback). Put personal `uv` resolver settings (`exclude-newer`, `exclude-newer-package`, `override-dependencies`) in `uv.toml` (and optional `overrides.txt`), which `uv pip install` discovers from the workspace root. Ignore generated and local files in the workspace repo (not in its member repos):
 
 ```gitignore
 /repos-local.txt
-/pyproject.toml
 /package.json
 /pnpm-workspace.yaml
 /pnpm-lock.yaml
 /node_modules/
 /pyrightconfig.json
-/uv.lock
 /.cargo/
 /.fastws-upgraded
 /.fastws-cargo-upgraded
 ```
 
-Keep project checkouts out of the workspace Git index too. When migrating a workspace that already tracks generated files, save local copies before pulling the change that untracks them, then restore those copies afterward. Also save personal repo entries to `repos-local.txt` before pulling a smaller baseline.
+Keep project checkouts out of the workspace Git index too. When migrating an older workspace that still has a generated root `pyproject.toml` and `uv.lock`, move personal `[tool.uv]` settings to `uv.toml` and `[tool.fastws]` settings to `fastws.toml` before removing the old `pyproject.toml` and `uv.lock`.
 
 Then create and activate the uv environment (the examples use `~/aai-ws` as the workspace root; any directory works):
 
@@ -121,7 +119,7 @@ ws-setup AnswerDotAI/private-ws ~/aai-ws --workers 8
 ws-setup owner/workspace ~/my-workspace --python 3.13
 ```
 
-With `repo` and `dest`, `ws-setup` clones the workspace repo into a new directory (which must not exist, including as an empty directory or symlink), creates its `.venv`, installs fastws, clones the workspace repos, installs any missing Rust/WebAssembly/JavaScript prerequisites and `sccache` config, and runs that environment's `ws-sync`. It targets the new environment even when another workspace or uv tool environment is already active, and never changes shell startup files or harness settings. A failed step leaves the checkout in place for inspection.
+With `repo` and `dest`, `ws-setup` clones the workspace repo into a new directory (which must not exist, including as an empty directory or symlink), creates its `.venv`, installs `pip` and `fastws`, configures `<venv>/bin/activate` to clear inherited constraints and prior venv `PATH` entries, clones the workspace repos, installs any missing Rust/WebAssembly/JavaScript prerequisites and `sccache` config, and runs that environment's `ws-sync`. It targets the new environment even when another workspace or uv tool environment is already active, and never changes shell startup files or harness settings. A failed step leaves the checkout in place for inspection.
 
 With no `repo`, `ws-setup` inspects the existing workspace and completes any missing steps idempotently: installing `rustup` and `wasm32-unknown-unknown` when Rust/WebAssembly packages are present, installing and configuring local-disk `sccache`, and installing Vite+ (`vp`) and enabling its managed `node`/`pnpm` shims when JavaScript packages are present.
 
@@ -185,7 +183,7 @@ ws-build --out /tmp/dists
 ws-build --project solveit  # only this package and its transitive workspace dependencies
 ```
 
-`--project` accepts a Python or npm package name. Selection follows local Python runtime/build dependencies and JS runtime/development/optional dependencies, joining both sets for co-located packages. External registered projects and declared nested workspaces participate too. Other packages in the output directory are left untouched. Without it, the whole workspace is selected.
+`--project` accepts a Python or npm package name. Selection follows local Python runtime/build dependencies and JS runtime/development/optional dependencies, joining both sets for co-located packages. Python selection uses the same listed checkout roots as `ws-sync`. JS selection includes declared nested workspaces. Other packages in the output directory are left untouched. Without it, the whole workspace is selected.
 
 ### `cargo develop`
 
@@ -200,7 +198,7 @@ cargo develop --profile quick
 
 Run from the project root, or give its directory with `--path`. The command reads `python-source`, `module-name`, `manifest-path`, `bindings` and features from `[tool.maturin]`. `[tool.fastws] dev-profile = "quick"` selects a project's default for `cargo develop` (otherwise `release`). An explicit `--profile NAME` overrides the project default. Mixed projects must produce a `cdylib` and set `python-source`; `bindings = "bin"` projects build and install their binary targets directly into the active venv. Pass `--local` in a Git worktree to install the compiled extension inside `<root>/<python-source>/` without modifying `.venv`.
 
-The workspace's `[tool.fastws] cargo = "/path/to/cargo"` optionally selects one explicit Cargo executable for fastws builds, checks, metadata and tests, including nextest's subordinate Cargo calls. A missing executable fails without falling back. With no selection, subprocess uses its normal PATH and working-directory rules. Upstream Cargo stays installed and usable; manifests, profiles, features and package selection are unchanged.
+Workspace `fastws.toml` `cargo = "/path/to/cargo"` (or legacy `[tool.fastws]`) optionally selects one explicit Cargo executable for fastws builds, checks, metadata and tests, including nextest's subordinate Cargo calls. A missing executable fails without falling back. With no selection, subprocess uses its normal PATH and working-directory rules. Upstream Cargo stays installed and usable; manifests, profiles, features and package selection are unchanged.
 
 Optional workspace `cargo-target-dir` passes through Cargo's `CARGO_TARGET_DIR`. The path is absolute or relative to the fastws workspace; explicit caller/environment values win. Cargo's own `[unstable] root-dir` sets the actual common parent of local source repositories. Enable it with `fastws.core.cargo_setup(workspace, root_dir=True)`; later setup calls and integration snapshots keep it at their actual root, including sibling repositories. Cargo command-line/environment overrides keep their normal precedence. Sharing path-crate artifacts needs a Cargo that uses this root for metadata and source paths and tracks manifest-path dependencies: ordinary Cargo's `-Zroot-dir` alone is insufficient. A source root is not a virtual alias for another checkout.
 
@@ -218,7 +216,7 @@ Set `native-binaries = true` under `[tool.fastws]` to build and install the bina
 
 Set `post-develop-module = "package.generator"` under `[tool.fastws]` to run a generator after installing the native extension and binaries, before copying wheel data. It runs with the current Python in a fresh process from the project root, including when Cargo reuses its build. A failure stops `cargo develop` or `ws-sync`. Use it for generated files that need the rebuilt extension's metadata.
 
-Use `fastws.build_backend` as the build backend of a mixed Rust/Python project (with `fastws-cli>=0.0.29` alongside `maturin>=1.13,<2.0` in `[build-system].requires`) or a `bindings = "bin"` Rust CLI project (`fastws-cli>=0.0.39`). Inside a fastws workspace, `ws-sync` writes `[tool.uv.config-settings-package]` with `metadata-only = "1"` into the workspace `pyproject.toml`, so editable builds through `uv sync` install only Python metadata (and the source path when `python-source` is set) and leave Rust compilation to `cargo develop`, which installs the extension, binaries, and wheel data files. Outside the workspace, including `pip install -e .` in CI and standalone installs, editable builds receive no `metadata-only` setting, stage any `native-binaries`, and delegate to maturin so they compile normally.
+Use `fastws.build_backend` as the build backend of a mixed Rust/Python project (with `fastws-cli>=0.0.29` alongside `maturin>=1.13,<2.0` in `[build-system].requires`) or a `bindings = "bin"` Rust CLI project (`fastws-cli>=0.0.39`). During `ws-sync`, fastws passes `metadata-only=1` on the editable install so the backend writes only Python metadata and source paths and leaves Rust compilation to `cargo develop`, which installs the extension, binaries, and wheel data files. Outside `ws-sync`, including `pip install -e .` in CI and standalone installs, editable builds receive no `metadata-only` setting, stage any `native-binaries`, and delegate to maturin so they compile normally.
 
 For distribution wheels containing the binaries, also set `[tool.maturin].data` to a generated wheel-data directory. With `native-binaries = true`, wheel builds through the backend replace its `scripts/` subdirectory with the current Python-free binaries, then delegate packaging to maturin. Explicit profile, target and feature arguments from maturin's build settings also apply to the binaries. Without `native-binaries`, wheel builds go straight to maturin, and `[tool.maturin].data` is optional.
 
@@ -259,9 +257,9 @@ Syncing proceeds in this order:
 3. Pull project updates, using the same changed-origin check as `ws-pull`.
 4. Update workspace metadata and install the projects.
 
-By default, `ws-sync` uses the active venv's parent as the workspace root. It creates a missing `pyproject.toml` as described above. GitHub checkouts at the root that are absent from both lists are added to `repos-local.txt`, including non-Python repos. Root checkouts matching `[tool.fastws].exclude` are not automatically added. Directories prefixed with `_` are left alone unless explicitly listed.
+By default, `ws-sync` locates the workspace root by walking the current directory and its ancestors for `repos.txt`, `repos-local.txt`, or `fastws.toml`, falling back to the active `VIRTUAL_ENV` parent.
 
-Fastws maintains explicit `tool.uv.workspace.members` entries from valid top-level Python projects under the workspace root (skipping `.`- and `_`-prefixed directories, non-Python directories, and templates whose `[project].name` still holds `{placeholder}`), while preserving explicit globs and nested paths. Use `exclude = [...]` under `[tool.fastws]` to keep a valid project out of the workspace. Syncing prunes stale `{ workspace = true }` entries and renamed external path entries from `[tool.uv.sources]` and `[project].dependencies`, while preserving unrelated dependencies and hand-written `[tool.uv.sources]` entries, including path and Git sources.
+For each repo in `repos.txt` or `repos-local.txt`, `ws-sync` looks for a single Python project in the checkout's root `pyproject.toml`. It skips `exclude` matches in `fastws.toml` and projects with a missing or placeholder `[project].name`. It never searches subdirectories for Python projects or creates a workspace `pyproject.toml` or `uv.lock`.
 
 Each sync regenerates Cargo overrides in the workspace's `.cargo/config.toml`. `[patch.crates-io]` gets an entry for each local crate, including nested Cargo workspace members, that some local manifest requires from crates.io: by version alone, without `path`, `git` or `workspace`, in any dependency table or `[workspace.dependencies]`. Git dependencies that name local crates get entries under the matching URL. Builds under the workspace root use these local checkouts. Entries pointing outside the root and other configuration sections are preserved.
 
@@ -269,21 +267,21 @@ Sync also defaults `[term] quiet = true` in that file to suppress routine Cargo 
 
 Do not commit a `Cargo.lock` generated under these patches. Its source-less local entries cannot be resolved on another machine.
 
-Sync configures Cargo's `rustc-wrapper` in `.cargo/config.toml` for local-disk `sccache` (preserving any custom third-party wrapper already configured). It maintains `.cargo/sccache.toml` (`basedirs` and `[cache.disk]`, stripping any legacy `[cache.multilevel]`/`[cache.s3]` entries) and writes a minimal `#!/bin/sh` script at `.cargo/sccache` (named `sccache` so `cc-rs` also wraps C/C++/assembly build scripts) that exports `SCCACHE_CONF` (plus optional Linux `flock(1)` on `/tmp/aai-ws-timing.{gate,lock}` when `[tool.fastws] timing-lock = true`) and execs `sccache` with zero Python startup overhead. If `sccache` isn't installed, sync warns and tells you to run `ws-setup`.
+Sync configures Cargo's `rustc-wrapper` in `.cargo/config.toml` for local-disk `sccache` (preserving any custom third-party wrapper already configured). It maintains `.cargo/sccache.toml` (`basedirs` and `[cache.disk]`, stripping any legacy `[cache.multilevel]`/`[cache.s3]` entries) and writes a minimal `#!/bin/sh` script at `.cargo/sccache` (named `sccache` so `cc-rs` also wraps C/C++/assembly build scripts) that exports `SCCACHE_CONF` (plus optional Linux `flock(1)` on `/tmp/aai-ws-timing.{gate,lock}` when `timing-lock = true` in `fastws.toml`) and execs `sccache` with zero Python startup overhead. If `sccache` isn't installed, sync warns and tells you to run `ws-setup`.
 
 For an isolated build workspace, `fastws.core.cargo_setup(root)` regenerates these Cargo patches and the same compiler wrapper without pulling, syncing Python or building.
 
-Fastws discovers JavaScript packages directly under the workspace root, explicitly registered external repo roots, paths or globs retained in `pnpm-workspace.yaml`, explicit nested paths declared under `[tool.fastws].js-packages` in a repo's `pyproject.toml`, and generated WebAssembly package directories declared under `[tool.fastws].wasm-package = { name = "...", path = "wasm/pkg" }` (when a repo root's own `package.json` already declares that same package name for live source exports, fastws links the repo root in `pnpm-workspace.yaml` and still builds and packs the `wasm-package` directory in `ws-build`). It also reads each package's own `workspaces` list for declared nested packages. The install, build and distribution graph use these same members; fastws does not scan arbitrary nested package files. Lockfiles do not affect discovery. `[tool.fastws].exclude` matches paths relative to the workspace root. Fastws skips `node_modules` and directories whose names start with `.` or `_`.
+Fastws discovers JavaScript packages directly under the workspace root, explicitly registered external repo roots, paths or globs retained in `pnpm-workspace.yaml`, explicit nested paths declared under `[tool.fastws].js-packages` in a repo's `pyproject.toml`, and generated WebAssembly package directories declared under `[tool.fastws].wasm-package = { name = "...", path = "wasm/pkg" }` (when a repo root's own `package.json` already declares that same package name for live source exports, fastws links the repo root in `pnpm-workspace.yaml` and still builds and packs the `wasm-package` directory in `ws-build`). It also reads each package's own `workspaces` list for declared nested packages. The install, build and distribution graph use these same members; fastws does not scan arbitrary nested package files. Lockfiles do not affect discovery. `fastws.toml` `exclude` matches paths relative to the workspace root. Fastws skips `node_modules` and directories whose names start with `.` or `_`.
 
 Each sync updates `packages` in the root `pnpm-workspace.yaml` (creating it with `linkWorkspacePackages: deep`, `preferWorkspacePackages: true`, and `minimumReleaseAge: 1440` by default) and maintains `private: true` in the root `package.json`. It preserves external paths, globs, and unrelated settings, and reports added and removed packages.
 
 When JavaScript workspace members are present, `ws-sync` reads `vp toolchain --json -g`, writes `devDependencies["vite-plus"]` to `package.json`, sets matching `vite@*` and `vitest@*` entries under `overrides` in `pnpm-workspace.yaml`, and adds those toolchain packages to `minimumReleaseAgeExclude` when `minimumReleaseAge` is enabled. Optional tracked `pnpm-workspace.shared.yaml` and `package.json.shared` files are merged on top on every sync. Object-valued fields merge one level deep, shared values win conflicts, and arrays replace rather than concatenate. Unrelated local settings remain; removing a shared key does not delete its local value. Use these files to declare `packageManager`, `devEngines.runtime`, shared policies such as `allowBuilds`, or explicit Vite+ overrides.
 
-Before `uv sync`, fastws regenerates `tool.uv.no-build-isolation-package` and `[tool.uv.config-settings-package]` (`metadata-only = "1"`) with the sorted package names of projects using `fastws.build_backend`, including external checkouts. These builds use the shared environment's `fastws-cli` and `maturin`, skip Rust compilation during editable installs inside the workspace, and keep metadata-only wheels separate from compiled editable wheels in uv's cache. Leave global build isolation enabled for other projects.
+Sync installs the selected Python projects (with merged extras) in one additive editable install into the active virtual environment (refusing if `<root>/.venv` exists and differs from the active venv). Fastws inspects `include-system-site-packages` in the active venv's `pyvenv.cfg` to choose the installer: `python -m pip install -C metadata-only=1 -C editable_mode=compat` when inheriting system site-packages, and `uv pip install` otherwise. Under `uv`, fastws passes `--config-settings-package <pkg>:metadata-only=1` (plus `--no-build-isolation-package <pkg>` when running inside that venv with `maturin` installed) for projects using `fastws.build_backend`, passes `-C editable_mode=compat` unless `uv.toml` already sets `editable_mode`, and passes `--overrides overrides.txt` when present. Unrelated personal packages installed with `pip install` or `uv pip install` remain untouched.
 
-After `uv sync`, fastws writes `_fastws_pytest.pth` into the workspace venv's `site-packages` to default `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`, keeping pytest plugins installed for one repo from leaking into others. Repos enable the plugins they need via `-p` in `addopts` (override for a run with `PYTEST_DISABLE_PLUGIN_AUTOLOAD=""`).
+After the editable install, fastws writes `_fastws_pytest.pth` into the target venv's `site-packages` to default `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`, keeping pytest plugins installed for one repo from leaking into others. Repos enable the plugins they need via `-p` in `addopts` (override for a run with `PYTEST_DISABLE_PLUGIN_AUTOLOAD=""`).
 
-After `uv sync`, fastws runs `cargo develop` (in mixed Rust/Python projects and `bindings = "bin"` Rust CLI projects without a `package.json`) and `cargo wasm` (in repos declaring `[tool.fastws].wasm-package`) concurrently in one pool of up to one project per CPU by default. Each `cargo wasm` build sets `CARGO_TARGET_DIR` to `<target>/wasm` so it does not contend with native builds on Cargo's target lock. For clean Git checkouts, sync sets `CARGO_INCREMENTAL=0` on `cargo develop` and `cargo wasm` (unless `CARGO_INCREMENTAL` is already set) so `sccache` caches workspace crates; dirty checkouts keep each repo's configured incremental setting. Cargo skips unchanged compilation inputs. Projects using `fastws.build_backend` should keep only packaging inputs in `tool.uv.cache-keys`; Rust source changes are handled by Cargo.
+Next, fastws runs `cargo develop` (in mixed Rust/Python projects and `bindings = "bin"` Rust CLI projects without a `package.json`) and `cargo wasm` (in repos declaring `[tool.fastws].wasm-package`) concurrently in one pool of up to one project per CPU by default, targeting the same venv and interpreter. Each `cargo wasm` build sets `CARGO_TARGET_DIR` to `<target>/wasm` so it does not contend with native builds on Cargo's target lock. For clean Git checkouts, sync sets `CARGO_INCREMENTAL=0` on `cargo develop` and `cargo wasm` (unless `CARGO_INCREMENTAL` is already set) so `sccache` caches workspace crates; dirty checkouts keep each repo's configured incremental setting. Cargo skips unchanged compilation inputs.
 
 After that build pool finishes, fastws runs any deferred `post-develop-module` generators (and wheel data copies), then re-runs `cargo wasm` once for any wasm package whose generator ran so generated assets and each `wasm/pkg/package.json` are up to date before JavaScript installation.
 
@@ -297,7 +295,7 @@ After the JavaScript builds finish, fastws runs `cargo develop` in `bindings = "
 
 When JavaScript workspaces are present, fastws requires Vite+ (`vp`) on `PATH` with managed `node` and `pnpm` shims active. When WebAssembly packages (`[tool.fastws].wasm-package`) are present, fastws also requires rustup's `rustc`/`cargo` proxies and the `wasm32-unknown-unknown` target. Run `ws-setup` to install or configure any missing prerequisites.
 
-At most once per day, sync upgrades Python dependencies with `uv sync -U`. At most once every seven days, when Rust crates are present, it updates the stable toolchain with `rustup update stable` (if `rustup` is on `PATH` and no `rust-toolchain.toml` or `rust-toolchain` exists at the workspace root) and runs a parallel `cargo update` in every member with a `Cargo.toml`. It prints the changes and records each run in its own stamp file inside the workspace's `.git` directory (`fastws-upgraded` and `fastws-cargo-upgraded`). Pass `--upgrade` to force both upgrades regardless of the last run time.
+At most once per day, sync upgrades Python dependencies with `-U` when installing via `uv pip` (venvs inheriting system site-packages keep `pip`'s default `only-if-needed` strategy so inherited base packages are not churned). At most once every seven days, when Rust crates are present, it updates the stable toolchain with `rustup update stable` (if `rustup` is on `PATH` and no `rust-toolchain.toml` or `rust-toolchain` exists at the workspace root) and runs a parallel `cargo update` in every member with a `Cargo.toml`. It prints the changes and records each run in its own stamp file inside the workspace's `.git` directory (`fastws-upgraded` and `fastws-cargo-upgraded`). Pass `--upgrade` to force both upgrades regardless of the last run time.
 
 ```bash
 ws-sync
@@ -313,8 +311,8 @@ Add a repo to `repos-local.txt`, then run `ws-sync`. Repos already in either lis
 The argument determines how fastws locates the checkout:
 
 - `owner/repo` clones the repository.
-- An existing local folder uses its `origin` remote to resolve `owner/repo`. It needs a `pyproject.toml`, `Cargo.toml` or `package.json`; Rust-only and JavaScript-only projects need no Python scaffold. The command reports missing project metadata, Git repo or GitHub origin.
-- A path outside the workspace root leaves the checkout in place and records its location in the local list. The checkout needs no root `pyproject.toml`. Sync discovers its packages.
+- An existing folder directly under the workspace root uses its `origin` remote to resolve `owner/repo`. It needs a `pyproject.toml`, `Cargo.toml` or `package.json`; Rust-only and JavaScript-only projects need no Python scaffold. The command reports missing project metadata, Git repo or GitHub origin.
+- A path outside the workspace root leaves the checkout in place and records its location in the local list. Only a root `pyproject.toml` can supply an editable Python project.
 
 ```bash
 ws-add AnswerDotAI/fastws
@@ -325,15 +323,15 @@ ws-add ~/private  # stays where it is, recorded in repos-local.txt with its loca
 
 ### `ws-remove`
 
-Delete one or more personal repo clones and remove them from `repos-local.txt` and the workspace `pyproject.toml`. Run `uv sync` once after processing all repos.
+Remove one or more listed repos from every list they appear in (`repos.txt`, `repos-local.txt`, or both). Committing and sharing a change to `repos.txt` changes the team's baseline. The command refuses unlisted repos and external or custom checkout locations.
 
-The command refuses shared baseline members. Edit `repos.txt` deliberately to change the team's baseline. It also refuses external or custom checkout locations, which must be managed explicitly.
+Before changing either list, `ws-remove` checks that every existing checkout is clean, has an `origin` remote and has no unpushed commits. It processes repeated targets once. You can remove an entry even if its checkout is missing.
 
-Removal requires a clean Git checkout with an `origin` remote and no uncommitted changes or unpushed commits. The command validates all targets before changing anything. It asks for confirmation before deleting each checkout. Declining keeps that checkout but still removes its workspace metadata. Repeated targets are processed once:
+The confirmation prompt controls only directory deletion. Even if you keep the directory, `ws-remove` removes the list entries and uninstalls the active environment's editable package if it points to that checkout. Other installs and transitive dependencies stay intact.
 
 ```bash
-ws-remove owner/personal-project
-ws-remove personal-project  # bare folder name also works if the directory exists
+ws-remove owner/project
+ws-remove project         # use owner/project if the name is ambiguous
 ws-remove owner/project-one project-two project-three
 ```
 
@@ -356,10 +354,9 @@ The newest release is selected by version number, since publish timestamps can b
 
 Commits whose message matches a start-anchored regex from the skip set need no release and aren't reported. `DEFAULT_SKIP` in `fastws.releases` defines the built-in set for version bumps and housekeeping, including `bump`, `nbdev regen`, `.gitignore`, `docs`, and `CI`.
 
-Use `[tool.fastws]` in the workspace root `pyproject.toml` to add skip patterns. Its `release_exclude` list omits entire repos, such as applications that deploy instead of publishing releases:
+Use `fastws.toml` at the workspace root (or legacy `[tool.fastws]` in `pyproject.toml`) to add skip patterns. Its `release_exclude` list omits entire repos, such as applications that deploy instead of publishing releases:
 
 ```toml
-[tool.fastws]
 release_skip = ["docs only"]
 release_exclude = ["solveit", "md_site"]
 ```

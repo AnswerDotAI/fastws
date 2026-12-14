@@ -33,6 +33,7 @@ wasm-package = { name = "root-wasm-js", path = "wasm/pkg" }''')
     unused_wasm = _mk_proj(root, 'unused-wasm', r'''[tool.fastws]
 wasm-package = { name = "@example/unused-wasm", path = "wasm/pkg" }''')
     _mk_proj(root, 'unrelated')
+    (root/'repos.txt').write_text('owner/app\nowner/my-lib\nowner/used-wasm\nowner/root-wasm\nowner/unused-wasm\nowner/unrelated\n')
     (root/'repos-local.txt').write_text(f'owner/external {external}')
     frontend = app/'frontend'
     frontend.mkdir()
@@ -71,6 +72,7 @@ def _archive_text(path, suffix):
 def test_mixed_distributions(tmp_path, capfd):
     app, styles, out = tmp_path/'app', tmp_path/'styles', tmp_path/'.dists'
     for d in app, styles: d.mkdir()
+    (tmp_path/'repos.txt').write_text('owner/app')
     lock = tmp_path/'pnpm-lock.yaml'
     lock.write_text('lockfileVersion: "9.0"\npackages:\n  theme@1.0.0: {}\n')
     (app/'pyproject.toml').write_text(r'''[project]

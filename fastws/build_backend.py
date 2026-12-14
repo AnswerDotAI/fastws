@@ -1,6 +1,6 @@
 r"""Maturin build backend whose editable installs skip Rust when configured with `metadata-only`, and whose wheels can include Cargo binaries.
 
-Configure `build-backend = "fastws.build_backend"` in `pyproject.toml` to share `maturin`'s wheel and sdist hooks while letting `uv` install editable metadata without rebuilding Rust extensions (`prepare_metadata_for_build_editable`, `build_sdist`, and `get_requires_for_build_*` re-export `maturin`'s hooks).
+Configure `build-backend = "fastws.build_backend"` in `pyproject.toml` to share `maturin`'s wheel and sdist hooks while letting editable installs write metadata without rebuilding Rust extensions (`prepare_metadata_for_build_editable`, `build_sdist`, and `get_requires_for_build_*` re-export `maturin`'s hooks).
 """
 # - order: 5
 # - title: PEP 517 build backend
@@ -13,7 +13,7 @@ from zipfile import ZipFile, ZIP_DEFLATED
 import maturin
 from .cargo import settings, stage_binaries
 
-METADATA_ONLY = 'metadata-only' # PEP 660 config setting set by workspace `pyproject.toml` so editable installs leave Rust builds to `cargo develop`
+METADATA_ONLY = 'metadata-only' # PEP 660 config setting set by fastws (`-C metadata-only=1`) so editable installs leave Rust builds to `cargo develop`
 
 
 def _stage(config_settings, default_profile='release'):

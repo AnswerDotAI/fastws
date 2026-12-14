@@ -1,13 +1,13 @@
 """Fast workspace tools for multi-repo management.
 
-Each command is exposed both as a `ws-*` or `cargo-*` CLI entry point and as a Python function re-exported at top-level `fastws`. Commands locate the workspace root from `workspace`, the active virtual environment's parent, or the current directory, and raise `SystemExit` on invalid arguments or repository state.
+Each command is exposed both as a `ws-*` or `cargo-*` CLI entry point and as a Python function re-exported at top-level `fastws`. Commands locate the workspace root from `workspace`, the current directory or its ancestors, or the active virtual environment's parent, and raise `SystemExit` on invalid arguments or repository state.
 """
 # - order: 2
 # - title: Workspace commands
 
 __all__ = ["ws_setup", "ws_clone", "ws_pull", "ws_status", "ws_branches", "ws_build", "ws_sync", "ws_add", "ws_remove", "cargo_develop", "cargo_stage", "cargo_setup"]
 
-import fnmatch, json, os, re, shlex, shutil, subprocess, sys, tarfile, time
+import fnmatch, importlib.metadata, importlib.util, json, os, re, shlex, shutil, subprocess, sys, tarfile, time, urllib.parse, urllib.request
 from pathlib import Path
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
@@ -20,7 +20,6 @@ from fastcore.xdg import xdg_cache_home
 from fastcore.xtras import dumps_toml, repo_details, write_if_changed
 from fastgit import Git
 from ghapi.core import EMPTY_TREE_SHA, dep_key
-from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 import tomllib, yaml
 
@@ -85,15 +84,16 @@ def _toml_table(doc, *keys):
     for k in keys: doc = doc.setdefault(k, {})
     return doc
 
-def _ws_root(workspace: str = "", repos_file: str = "repos.txt", pyproject_file: str = "pyproject.toml",
-    template_file: str = "pyproject.tmpl") -> Path:
+def _ws_root(workspace: str = "", repos_file: str = "repos.txt", *, start: str|Path = None) -> Path:
     if workspace: return Path(workspace).expanduser().resolve()
-    for env_name in "UV_PROJECT_ENVIRONMENT","VIRTUAL_ENV":
-        if not (env := os.environ.get(env_name)): continue
+    base = (Path(start).expanduser() if start else Path.cwd()).resolve()
+    markers = (repos_file, _local_repos_path(repos_file), "fastws.toml")
+    for d in (base, *base.parents):
+        if any(_resolve_path(d, m).exists() for m in markers): return d
+    if env := os.environ.get("VIRTUAL_ENV"):
         root = Path(env).expanduser().resolve().parent
-        paths = (repos_file, _local_repos_path(repos_file), pyproject_file, template_file)
-        if any(_resolve_path(root, p).exists() for p in paths): return root
-    return Path.cwd().resolve()
+        if any(_resolve_path(root, m).exists() for m in (*markers, "pyproject.toml")): return root
+    return base
 
 def _parse_github_repo(remote: str) -> str|None:
     u = remote.strip().rstrip("/")
@@ -107,21 +107,14 @@ def _normalize_repo(repo: str) -> str:
     if re.fullmatch(r"[^/\s]+/[^/\s]+", repo): return repo
     raise SystemExit(f"Invalid repo: {repo}. Expected owner/repo or GitHub URL")
 
-def _ws_cfg(root: Path):
-    pyproject = root/"pyproject.toml"
-    if not pyproject.exists(): return ["./*"], []
-    try: data = pyproject.read_toml()
-    except tomllib.TOMLDecodeError: return ["./*"], []
-    ws = data.get("tool", {}).get("uv", {}).get("workspace", {})
-    members = ws["members"] if "members" in ws else ["./*"]
-    exclude = ws.get("exclude") or []
-    return members, exclude
-
 def _fastws_cfg(root: Path) -> dict:
-    "The `[tool.fastws]` table from the workspace root pyproject.toml (empty when absent)."
+    "Workspace `fastws.toml` (top-level keys) or `[tool.fastws]` from `pyproject.toml` (empty when absent)."
+    cfg = root/"fastws.toml"
+    if cfg.exists():
+        data = cfg.read_toml()
+        return data.get("tool", {}).get("fastws", data)
     pyproj = root/"pyproject.toml"
-    if not pyproj.exists(): return {}
-    return pyproj.read_toml().get("tool", {}).get("fastws", {})
+    return pyproj.read_toml().get("tool", {}).get("fastws", {}) if pyproj.exists() else {}
 
 def _matches_ws(name: str, pattern: str) -> bool:
     pattern = pattern.strip()
@@ -133,44 +126,15 @@ def _project_dirs(root: Path, manifest="", members=("*",), exclude=()) -> list[P
     return [d for d in dirs if d.is_dir() and (not manifest or (d/manifest).is_file())
         and not any(_matches_ws(os.path.relpath(d, root), e) for e in exclude)]
 
-def _ws_dirs(root: Path) -> list[Path]:
-    members, exclude = _ws_cfg(root)
-    return [d for d in _project_dirs(root, members=members, exclude=exclude)
-        if not any(p.startswith(".") and p not in (".", "..") for p in Path(os.path.relpath(d, root)).parts)]
-
-def _root_git_dirs(root: Path) -> list[Path]:
-    "Every git checkout directly under `root`, whatever the uv workspace config; `_`-prefixed dirs are private"
-    return [d for d in sorted(root.iterdir()) if d.is_dir() and not d.name.startswith((".", "_")) and (d/".git").exists()]
-
-async def _discover_ws_repos(root: Path) -> list[str]:
-    exclude = _fastws_cfg(root).get("exclude", [])
-    dirs = [d for d in _root_git_dirs(root) if not any(_matches_ws(d.name, e) for e in exclude)]
-    async def origin(d):
-        url = await Git(d, sync=False).remote("get-url", "origin", mute_errors=True)
-        return _parse_github_repo(url) if url else None
-    res = [None]*len(dirs)
-    async for i, r in parallel_async_gen(origin, dirs, n_workers=32): res[i] = r
-    return [r for r in res if r]
-
-def filter_new_repos(existing: list[str], repos: list[str]) -> list[str]:
-    "Return entries from `repos` not already present in `existing` (case-insensitively, deduplicating within `repos`)."
-    seen = {_repo_key(r) for r in existing}
-    missing = []
-    for repo in repos:
-        if (key := _repo_key(_parse_repo_line(repo)[0])) in seen: continue
-        seen.add(key)
-        missing.append(repo)
-    return missing
-
-def _update_repos_file(repos_path: Path, repos: list[str]) -> list[str]:
-    existing = [repo for p in (repos_path, _local_repos_path(repos_path)) for repo in _load_repos(p)]
-    missing = filter_new_repos(existing, repos)
-    if not missing: return []
-    repos_path = _local_repos_path(repos_path)
-    content = repos_path.read_text() if repos_path.exists() else ""
+def _add_repo(repos_path: Path, line: str) -> bool:
+    "Append one personal entry unless either repo list already contains it."
+    local = _local_repos_path(repos_path)
+    key = _repo_key(_parse_repo_line(line)[0])
+    if any(_repo_key(r) == key for p in (repos_path, local) for r in _load_repos(p)): return False
+    content = local.read_text() if local.exists() else ""
     if content and not content.endswith("\n"): content += "\n"
-    repos_path.write_text(content + "\n".join(missing) + "\n")
-    return missing
+    local.write_text(content + line + "\n")
+    return True
 
 def remove_repo_line(text: str, repo: str) -> tuple[str, bool]:
     "Remove lines matching `repo` (case-insensitively) from repos-file `text`, preserving comments; return `(updated_text, removed)`."
@@ -186,204 +150,147 @@ def _remove_from_repos_file(repos_path: Path, repo: str) -> bool:
     if removed: repos_path.write_text(updated)
     return removed
 
-def remove_from_pyproject_toml(text: str, names: list[str], dirs: list[str] = None) -> tuple[str, list[str]]:
-    "Remove `names` (deps/sources) and `dirs` (workspace members) from `pyproject.toml` text; return `(updated_text, removed_names)`."
-    doc = tomllib.loads(text)
-    sources = doc.get("tool", {}).get("uv", {}).get("sources", {})
-    deps = list(doc.get("project", {}).get("dependencies", []))
-    ws = doc.get("tool", {}).get("uv", {}).get("workspace", {})
-    targets = {_pkg_key(n) for n in names}
-    removed = sorted({_pkg_key(s) for s in sources if _pkg_key(s) in targets} | {_pkg_key(dep_key(d)) for d in deps if _pkg_key(dep_key(d)) in targets})
-    drop_dirs = set(dirs or ())
-    cur_members = list(ws.get("members") or [])
-    new_members = [m for m in cur_members if m.removeprefix("./") not in drop_dirs]
-    if not removed and new_members == cur_members: return text, []
-    for k in [k for k in sources if _pkg_key(k) in targets]: del sources[k]
-    if removed: _toml_table(doc, "project")["dependencies"] = [d for d in deps if _pkg_key(dep_key(d)) not in targets]
-    if new_members != cur_members: _toml_table(doc, "tool", "uv", "workspace")["members"] = new_members
-    return dumps_toml(doc), removed
-
-def _remove_from_pyproject(pyproject_path: Path, names: list[str], dirs: list[str] = None) -> list[str]:
-    if not pyproject_path.exists(): return []
-    updated, removed = remove_from_pyproject_toml(pyproject_path.read_text(), names, dirs=dirs)
-    write_if_changed(pyproject_path, updated)
-    return removed
-
-def _pyproject_name(path: Path) -> str|None:
-    "`[project].name` as written, with any `{placeholder}` slots left in"
+def _project_name(d: Path) -> str|None:
+    "Python project at the checkout root, skipping templates."
+    path = d/'pyproject.toml'
+    if not path.is_file(): return None
     try: data = path.read_toml()
     except tomllib.TOMLDecodeError:
         print(f"Skipping invalid TOML: {path}")
         return None
     name = data.get("project", {}).get("name")
-    return name if isinstance(name, str) and name else None
+    if isinstance(name, str) and name and '{' not in name and '}' not in name: return name
 
-def _is_placeholder(name: str|None) -> bool: return bool(name) and ("{" in name or "}" in name)
+def _is_excluded(root: Path, d: Path, exclude) -> bool:
+    if not exclude: return False
+    rel = os.path.relpath(d.resolve(), root.resolve())
+    return any(_matches_ws(rel, e) or _matches_ws(d.name, e) for e in exclude)
 
-def _read_pyproject_name(path: Path) -> str|None:
-    "`[project].name`, or None when it is missing or still a template placeholder"
-    name = _pyproject_name(path)
-    return None if _is_placeholder(name) else name
+def _workspace_projects(root: Path, entries):
+    "Python projects at listed checkout roots, with their selected extras."
+    exclude = _fastws_cfg(root).get("exclude", [])
+    return [(name, d.resolve(), extras) for _, d, extras in entries
+            if not _is_excluded(root, d, exclude) and (name := _project_name(d))]
 
-def _ws_projects(root: Path) -> list[str]:
-    return [name for d in (o for o in _ws_dirs(root) if (o/"pyproject.toml").exists())
-        if (name := _read_pyproject_name(d/"pyproject.toml"))]
+def _venv_bin(venv: Path) -> Path: return venv/("Scripts" if os.name == "nt" else "bin")
+def _venv_python(venv: Path) -> Path: return _venv_bin(venv)/("python.exe" if os.name == "nt" else "python")
 
-def _external_projects(root: Path, dirs: list[Path]) -> list[tuple[str,str]]:
-    "(name, relpath from `root`) for each valid Python project in `dirs`: the dir itself if it is one, else its immediate subdirs"
-    res = []
-    for d in dirs:
-        if not d.is_dir(): continue
-        cands = [d] if (d/"pyproject.toml").exists() else [p for p in _project_dirs(d, "pyproject.toml") if not p.name.startswith((".", "_"))]
-        for c in cands:
-            if name := _read_pyproject_name(c/"pyproject.toml"): res.append((name, os.path.relpath(c, root)))
-    return res
+def _active_venv(root: Path = None, *, required: bool = True) -> Path|None:
+    "Active virtual environment (`VIRTUAL_ENV`, else current venv); refuses when `<root>/.venv` exists and differs."
+    if env := os.environ.get("VIRTUAL_ENV"): venv = Path(env).expanduser().resolve()
+    elif sys.prefix != sys.base_prefix: venv = Path(sys.prefix).resolve()
+    elif required:
+        hint = root/".venv" if root and (root/".venv").is_dir() else "the workspace venv"
+        raise SystemExit(f"No active virtual environment: activate {hint} first.")
+    else: return None
+    if root and (ws_venv := root/".venv").is_dir() and ws_venv.resolve() != venv:
+        raise SystemExit(f"Active venv ({venv}) differs from {ws_venv.resolve()}: activate {ws_venv} first.")
+    return venv
 
-def _repo_extras(root: Path, entries) -> dict[str, set[str]]:
-    "Package extras selected by the repo lists, including empty selections for removal on sync."
-    return {_pkg_key(name): extras for _,d,extras in entries for name,_ in _external_projects(root, [d])}
+def _site_packages(venv: Path) -> Path|None:
+    cands = sorted(venv.glob("lib/python*/site-packages")) + sorted(venv.glob("Lib/site-packages"))
+    return cands[0] if cands else None
 
-def _valid_project_dir(d: Path) -> bool: return (d/"pyproject.toml").exists() and bool(_read_pyproject_name(d/"pyproject.toml"))
+def _uses_system_site_packages(venv: Path) -> bool:
+    "True when `venv/pyvenv.cfg` enables `include-system-site-packages`."
+    cfg = venv/"pyvenv.cfg"
+    if not cfg.exists(): return False
+    for line in cfg.read_text().splitlines():
+        k, sep, v = line.partition("=")
+        if sep and k.strip().lower() == "include-system-site-packages": return v.strip().lower() == "true"
+    return False
 
-def sync_ws_members_toml(text: str, candidates: list[str]) -> tuple[str, list[str], list[str]]:
-    "Regenerate explicit `tool.uv.workspace.members` in `pyproject.toml` text from valid `candidates`, respecting `[tool.fastws].exclude`."
-    doc = tomllib.loads(text)
-    ws = doc.get("tool", {}).get("uv", {}).get("workspace", {})
-    cur = list(ws.get("members") or [])
-    exclude = [e for e in doc.get("tool", {}).get("fastws", {}).get("exclude", []) if isinstance(e, str)]
-    kept = [m for m in cur if (any(c in m for c in "*?[") and m not in ("*", "./*")) or "/" in m.removeprefix("./")]
-    auto = [name for name in sorted(candidates) if not name.startswith((".", "_")) and not any(_matches_ws(name, e) for e in exclude)]
-    new = kept + [d for d in auto if d not in kept]
-    stale_ex = not any(any(c in m for c in "*?[") for m in new) and "exclude" in ws
-    if new == cur and not stale_ex: return text, [], []
-    ws_tbl = _toml_table(doc, "tool", "uv", "workspace")
-    ws_tbl["members"] = new
-    if stale_ex: del ws_tbl["exclude"]
-    return dumps_toml(doc), *_entry_changes(cur, new)
+def _uv_sets_editable_mode(root: Path) -> bool:
+    "True when uv's config already defines `editable_mode` under `config-settings` (passing `-C` again duplicates it into a list)."
+    cfg_dir = Path(os.environ.get("XDG_CONFIG_HOME", Path.home()/".config")).expanduser()
+    proj_cfg = (root/"uv.toml", ()) if (root/"uv.toml").exists() else (root/"pyproject.toml", ("tool", "uv"))
+    for p, path in (proj_cfg, (cfg_dir/"uv/uv.toml", ())):
+        if not p.exists(): continue
+        try: data = p.read_toml()
+        except tomllib.TOMLDecodeError: continue
+        for k in path: data = data.get(k, {})
+        if "editable_mode" in (data.get("config-settings") or {}) or "editable_mode" in (data.get("pip", {}).get("config-settings") or {}): return True
+    return False
 
-def _sync_ws_members(pyproject_path: Path, root: Path) -> tuple[list[str], list[str]]:
-    "Regenerate explicit `tool.uv.workspace.members` from valid top-level Python projects, respecting `[tool.fastws].exclude`."
-    if not pyproject_path.exists(): return [], []
-    candidates = [d.name for d in sorted(root.iterdir()) if d.is_dir() and _valid_project_dir(d)]
-    updated, added, removed = sync_ws_members_toml(pyproject_path.read_text(), candidates)
-    write_if_changed(pyproject_path, updated)
-    return added, removed
-
-def _init_ws_pyproject(path: Path, python: str = f"{sys.version_info.major}.{sys.version_info.minor}") -> bool:
-    if path.exists(): return False
-    major,minor = map(int, python.split(".")[:2])
-    name = re.sub(r"[^a-z0-9]+", "-", path.parent.name.casefold()).strip("-") or "workspace"
-    path.write_text(f'''[project]
-name = "{name}"
-version = "0.0.1"
-requires-python = ">={major}.{minor},<{major}.{minor+1}"
-dependencies = []
-
-[tool.uv.workspace]
-members = []
-''')
-    return True
-
-def _is_stale_source(key: str, spec, proj_keys: set[str], ext_by_path: dict[str, str]) -> bool:
-    if not isinstance(spec, dict): return False
-    if spec.get("workspace"): return _pkg_key(key) not in proj_keys
-    p = spec.get("path")
-    return isinstance(p, str) and (norm := os.path.normpath(p)) in ext_by_path and _pkg_key(key) != ext_by_path[norm]
-
-def sync_ws_pyproject_toml(text: str, projects: list[str], externals: list[tuple] = None,
-    extras: dict[str, set] = None) -> tuple[str, list[str], list[str]]:
-    "Update workspace `pyproject.toml` text with `projects`, `externals`, and `extras`; return `(updated_text, added, removed)`."
-    doc = tomllib.loads(text)
-    sources = doc.get("tool", {}).get("uv", {}).get("sources", {})
-    proj_keys = {_pkg_key(p) for p in projects}
-    ext_by_path = {os.path.normpath(p): _pkg_key(n) for n, p in (externals or [])}
-    active_keys = proj_keys | set(ext_by_path.values())
-    stale = [k for k, spec in sources.items() if _is_stale_source(k, spec, proj_keys, ext_by_path)]
-    for k in stale: del sources[k]
-    removed = [k for k in stale if _pkg_key(k) not in active_keys]
-    removed_keys = {_pkg_key(k) for k in removed}
-    source_keys = {_pkg_key(proj) for proj in sources}
-    missing = [proj for proj in projects if _pkg_key(proj) not in source_keys]
-    ext_missing = [(n,p) for n,p in (externals or []) if _pkg_key(n) not in source_keys]
-    if missing or ext_missing:
-        src_tbl = _toml_table(doc, "tool", "uv", "sources")
-        for proj in missing: src_tbl[proj] = {"workspace": True}
-        for n,p in ext_missing: src_tbl[n] = {"path": p, "editable": True}
-    cur_deps = list(doc.get("project", {}).get("dependencies", []))
-    deps = [dep for dep in cur_deps if _pkg_key(dep_key(dep)) not in removed_keys]
-    dep_keys = {_pkg_key(dep_key(dep)) for dep in deps}
-    for proj in projects + [n for n,_ in (externals or [])]:
-        if _pkg_key(proj) in dep_keys: continue
-        deps.append(proj)
-        dep_keys.add(_pkg_key(proj))
-    for i,dep in enumerate(deps):
-        if (key := _pkg_key(dep_key(dep))) not in (extras or {}): continue
-        req = Requirement(dep)
-        if {canonicalize_name(e) for e in req.extras} == extras[key]: continue
-        req.extras = extras[key]
-        deps[i] = str(req)
-    if not (stale or missing or ext_missing) and deps == cur_deps: return text, [], []
-    if deps != cur_deps: _toml_table(doc, "project")["dependencies"] = deps
-    return dumps_toml(doc), missing + [n for n,_ in ext_missing], removed
-
-def _ensure_ws_pyproject(pyproject_path: Path, template_path: Path):
-    if pyproject_path.exists(): return
-    if template_path.exists(): shutil.copyfile(template_path, pyproject_path)
-    else: _init_ws_pyproject(pyproject_path)
-
-def _sync_ws_pyproject(pyproject_path: Path, template_path: Path, projects: list[str], externals: list[tuple] = None,
-    extras: dict[str, set] = None) -> tuple[list[str], list[str]]:
-    _ensure_ws_pyproject(pyproject_path, template_path)
-    updated, added, removed = sync_ws_pyproject_toml(pyproject_path.read_text(), projects, externals=externals, extras=extras)
-    write_if_changed(pyproject_path, updated)
-    return added, removed
-
-def sync_build_backend_toml(text: str, packages: list[str]) -> str:
-    "Update uv's build-isolation and metadata-only settings in `pyproject.toml` text for `packages` using `fastws.build_backend`."
+def _install_cmd(root: Path, venv: Path, projects, *, upgrade: bool = False) -> list[str]:
+    "One additive editable install command (`pip` when inheriting system site-packages, `uv pip` otherwise)."
     from .build_backend import METADATA_ONLY
-    doc = tomllib.loads(text)
-    packages = sorted(set(packages))
-    uv = doc.get('tool', {}).get('uv', {})
-    cur_iso = list(uv.get('no-build-isolation-package', []))
-    cur_cfg = {k: dict(v) for k, v in uv.get('config-settings-package', {}).items() if isinstance(v, dict)}
-    pkg_keys = {_pkg_key(p): p for p in packages}
-    new_cfg = {}
-    for pkg, opts in cur_cfg.items():
-        merged = {k: v for k, v in opts.items() if k != METADATA_ONLY}
-        if (key := _pkg_key(pkg)) in pkg_keys:
-            merged[METADATA_ONLY] = '1'
-            new_cfg[pkg_keys[key]] = merged
-        elif merged: new_cfg[pkg] = merged
-    for pkg in packages: new_cfg.setdefault(pkg, {METADATA_ONLY: '1'})
-    if packages == cur_iso and new_cfg == cur_cfg: return text
-    if packages != cur_iso: _toml_table(doc, 'tool', 'uv')['no-build-isolation-package'] = packages
-    if new_cfg != cur_cfg:
-        if new_cfg: _toml_table(doc, 'tool', 'uv')['config-settings-package'] = {pkg: new_cfg[pkg] for pkg in sorted(new_cfg)}
-        elif 'config-settings-package' in doc.get('tool', {}).get('uv', {}): del doc['tool']['uv']['config-settings-package']
-    return dumps_toml(doc)
+    py = str(_venv_python(venv))
+    editables = [arg for _, d, extras in projects for arg in ("-e", f"{d}[{','.join(sorted(extras))}]" if extras else str(d))]
+    if _uses_system_site_packages(venv):
+        return [py, "-m", "pip", "install", "-C", f"{METADATA_ONLY}=1", "-C", "editable_mode=compat", *editables]
+    cmd = ["uv", "pip", "install", "--python", py]
+    if not _uv_sets_editable_mode(root): cmd += ["-C", "editable_mode=compat"]
+    if upgrade: cmd.append("-U")
+    if (overrides := root/"overrides.txt").is_file(): cmd += ["--overrides", str(overrides)]
+    backend_pkgs = sorted({name for name, d, _ in projects
+        if (d/"pyproject.toml").read_toml().get("build-system", {}).get("build-backend") == "fastws.build_backend"})
+    if backend_pkgs:
+        use_no_iso = venv == Path(sys.prefix).resolve() and importlib.util.find_spec("maturin") is not None
+        for pkg in backend_pkgs:
+            cmd += ["--config-settings-package", f"{pkg}:{METADATA_ONLY}=1"]
+            if use_no_iso: cmd += ["--no-build-isolation-package", pkg]
+    return cmd + editables
 
-def _sync_build_backend(pyproject_path: Path, projects: list[tuple]):
-    "Regenerate uv's build-isolation and metadata-only config settings for projects using the fastws backend."
-    packages = [name for name, d in projects
-        if (d/'pyproject.toml').read_toml().get('build-system', {}).get('build-backend') == 'fastws.build_backend']
-    write_if_changed(pyproject_path, sync_build_backend_toml(pyproject_path.read_text(), packages))
+def _editable_owned_by(venv: Path, name: str, d: Path) -> bool:
+    "True when `name` is installed in `venv` as an editable checkout at `d`."
+    if not (site := _site_packages(venv)): return False
+    key, target = _pkg_key(name), d.resolve()
+    for dist in importlib.metadata.distributions(path=[str(site)]):
+        if not dist.name or _pkg_key(dist.name) != key: continue
+        if not (raw := dist.read_text("direct_url.json")): return False
+        data = json.loads(raw)
+        if not data.get("dir_info", {}).get("editable"): return False
+        url = data.get("url", "")
+        if not url.startswith("file://"): return False
+        p = Path(urllib.request.url2pathname(urllib.parse.urlparse(url).path)).resolve()
+        return p == target
+    return False
 
-def _site_packages(root: Path) -> Path|None:
-    envs = []
-    if uv_env := os.environ.get("UV_PROJECT_ENVIRONMENT"): envs.append(Path(uv_env))
-    envs.append(root/".venv")
-    if virtual_env := os.environ.get("VIRTUAL_ENV"): envs.append(Path(virtual_env))
-    for env in envs:
-        candidates = sorted(env.glob("lib/python*/site-packages")) + sorted(env.glob("Lib/site-packages"))
-        if candidates: return candidates[0]
-    return None
+def _uninstall_packages(venv: Path, names: list[str]):
+    py = str(_venv_python(venv))
+    cmd = [py, "-m", "pip", "uninstall", "-y", *names] if _uses_system_site_packages(venv) else ["uv", "pip", "uninstall", "--python", py, *names]
+    subprocess.run(cmd, check=True)
 
-def _write_pytest_pth(root: Path):
-    site = _site_packages(root)
-    if not site: return
-    pth = site / '_fastws_pytest.pth'
-    line = 'import os; os.environ.setdefault("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")\n'
-    write_if_changed(pth, line)
+def _write_pytest_pth(venv: Path):
+    if site := _site_packages(venv):
+        write_if_changed(site/"_fastws_pytest.pth", 'import os; os.environ.setdefault("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")\n')
+
+_CLEAN_ENV_VARS = ("UV_PROJECT_ENVIRONMENT", "UV_PROJECT", "UV_WORKING_DIR", "UV_CONSTRAINT", "PIP_CONSTRAINT", "PYTHONNOUSERSITE", "RUSTYGATE_ENV_DIR", "JUPYGATE_ENV_DIR")
+
+def _setup_env(venv: Path) -> dict:
+    "Clean child environment for `ws_setup`: activates `venv`, strips prior venv `bin` from `PATH`, and clears inherited constraints."
+    bindir = _venv_bin(venv)
+    env = {k: v for k, v in os.environ.items() if k not in _CLEAN_ENV_VARS}
+    env["VIRTUAL_ENV"] = str(venv)
+    drop = {bindir.resolve()}
+    if cur := os.environ.get("VIRTUAL_ENV"): drop.add(_venv_bin(Path(cur).expanduser()).resolve())
+    rest = [p for p in env.get("PATH", "").split(os.pathsep) if p and Path(p).expanduser().resolve() not in drop]
+    env["PATH"] = os.pathsep.join([str(bindir), *rest])
+    return env
+
+_ACTIVATE_CLEAN = r"""
+# fastws clean-env: isolate from ambient production constraints and prior venv PATH
+_FASTWS_PREV_VENV="${_FASTWS_PREV_VENV%/}"
+if [ -n "${_FASTWS_PREV_VENV-}" ] && [ "$_FASTWS_PREV_VENV" != "$VIRTUAL_ENV" ]; then
+    _p=":$PATH:"
+    while [ "${_p#*:"$_FASTWS_PREV_VENV/bin":}" != "$_p" ]; do
+        _p="${_p%%:"$_FASTWS_PREV_VENV/bin":*}:${_p#*:"$_FASTWS_PREV_VENV/bin":}"
+    done
+    _p="${_p#:}"; PATH="${_p%:}"; export PATH; unset _p
+fi
+unset _FASTWS_PREV_VENV PIP_CONSTRAINT UV_CONSTRAINT PYTHONNOUSERSITE RUSTYGATE_ENV_DIR JUPYGATE_ENV_DIR
+hash -r 2>/dev/null || true
+"""
+
+def _patch_activate(venv: Path):
+    "Patch `<venv>/bin/activate` so sourcing it clears inherited constraints and prior unactivated venv PATH."
+    act = venv/"bin"/"activate"
+    if not act.is_file(): return
+    text = act.read_text()
+    if "# fastws clean-env:" in text: return
+    text = text.replace("deactivate nondestructive", '_FASTWS_PREV_VENV="${VIRTUAL_ENV-}"\ndeactivate nondestructive', 1)
+    act.write_text(text.rstrip() + "\n" + _ACTIVATE_CLEAN.lstrip())
 
 async def _clone_one(repo: str, d: Path) -> str|None:
     if d.exists(): return
@@ -546,11 +453,11 @@ def ws_setup(
         root.parent.mkdir(parents=True, exist_ok=True)
         Git(root.parent, raise_exc=True).clone(f'git@github.com:{repo}.git', str(root))
         venv = root/'.venv'
-        bindir = venv/'bin'
-        env = dict(os.environ, VIRTUAL_ENV=str(venv), UV_PROJECT_ENVIRONMENT=str(venv),
-            UV_PROJECT=str(root), UV_WORKING_DIR=str(root), PATH=f'{bindir}{os.pathsep}{os.environ["PATH"]}')
+        bindir = _venv_bin(venv)
+        env = _setup_env(venv)
         subprocess.run(['uv', 'venv', '--python', python, str(venv)], cwd=root, env=env, check=True)
-        subprocess.run(['uv', 'pip', 'install', '--no-config', '--python', str(bindir/'python'), 'fastws-cli>=0.0.14'], cwd=root, env=env, check=True)
+        _patch_activate(venv)
+        subprocess.run(['uv', 'pip', 'install', '--no-config', '--python', str(_venv_python(venv)), 'pip', 'fastws-cli>=0.0.45'], cwd=root, env=env, check=True)
         clone = [str(bindir/'ws-clone'), '--repos-file', repos_file]
         if workers: clone += ['--workers', str(workers)]
         subprocess.run(clone, cwd=root, env=env, check=True)
@@ -782,15 +689,6 @@ def _npm_dists_by_pkg(out: Path) -> dict[str, list[Path]]:
         res.setdefault(name, []).append(p)
     return res
 
-def _build_projects(root: Path, repos_file: str) -> list[tuple[str, Path]]:
-    "(name, dir) for every Python project ws-sync installs: workspace members plus external checkouts."
-    repos_path = _resolve_path(root, repos_file)
-    entries = _load_repo_entries(repos_path, root)
-    ext_dirs = [d for _,d,_ in entries if d.resolve().parent != root.resolve()]
-    res = [(name, d) for d in _ws_dirs(root) if (d/"pyproject.toml").exists() and (name := _read_pyproject_name(d/"pyproject.toml"))]
-    res += [(n, _resolve_path(root, p)) for n,p in _external_projects(root, ext_dirs)]
-    return list(dict.fromkeys((name, d.resolve()) for name,d in res))
-
 def _dependency_dirs(start: Path, graph: dict) -> set[Path]:
     "The starting directory and its transitive local dependencies."
     seen, todo = set(), [start]
@@ -803,7 +701,8 @@ def _dependency_dirs(start: Path, graph: dict) -> set[Path]:
 
 def _build_selection(root: Path, repos_file: str, project: str = None):
     "Python projects, JS metadata and JS dependency graph for the selected mixed-language closure."
-    py = _build_projects(root, repos_file)
+    entries = _load_repo_entries(_resolve_path(root, repos_file), root)
+    py = [(name, d) for name, d, _ in _workspace_projects(root, entries)]
     wasm_pkgs = _wasm_packages(root, repos_file)
     packages, js_graph = _js_graph(_js_dirs(root, repos_file), wasm_pkgs)
     graph = {d: set(deps) for d,deps in js_graph.items()}
@@ -865,7 +764,7 @@ def cargo_stage(
 def ws_build(
     workspace: str = "",  # Workspace root; defaults to active venv parent when available
     out: str = ".dists",  # Output directory for Python sdists and npm tarballs, relative to the workspace root
-    repos_file: str = "repos.txt",  # Repo list, for checkouts outside the workspace root
+    repos_file: str = "repos.txt",  # Shared repo list, read alongside its local counterpart
     force: bool = False,  # Rebuild every selected distribution, ignoring existing artifacts
     workers: int = 16,  # Number of parallel workers
     project: str = None,  # Build only this package and its transitive workspace dependencies
@@ -1207,7 +1106,7 @@ def _repo_roots(root: Path, repos_file="repos.txt") -> list[Path]:
     "Candidate top-level workspace directories plus registered external checkouts."
     exclude = _fastws_cfg(root).get("exclude", [])
     dirs = _project_dirs(root, exclude=exclude)
-    dirs += [d for _,d,_ in _load_repo_entries(_resolve_path(root, repos_file), root) if d.is_dir()]
+    dirs += [d for _,d,_ in _load_repo_entries(_resolve_path(root, repos_file), root) if d.is_dir() and not _is_excluded(root, d, exclude)]
     return list(dict.fromkeys(d.resolve() for d in dirs if not d.name.startswith((".", "_")) and d.name != "node_modules"))
 
 def _wasm_package_spec(d: Path) -> tuple[str, Path] | None:
@@ -1378,7 +1277,7 @@ def _sync_cargo_env(repo: Path) -> dict[str, str] | None:
 def _build_wasm(repo: Path, env: dict = None):
     "Run `cargo wasm` in `repo` through the workspace's configured Cargo, isolated under `<target>/wasm`."
     from .cargo import _cargo_command
-    cmd, cmd_env = _cargo_command("wasm", env=env)
+    cmd, cmd_env = _cargo_command("wasm", env=env, root=repo)
     base = cmd_env.get("CARGO_TARGET_DIR")
     target = (repo.resolve() / Path(base).expanduser() if base else repo.resolve() / "target") / "wasm"
     cmd_env["CARGO_TARGET_DIR"] = str(target)
@@ -1422,46 +1321,26 @@ def _sync_js(root: Path, build_workers: int):
 
 @call_parse
 async def ws_sync(
-    workspace: str = "",  # Workspace root; defaults to active venv parent when available
-    repos_file: str = "repos.txt",  # Repo list to update from local git remotes
-    pyproject_file: str = "pyproject.toml",  # Workspace pyproject to update
-    template_file: str = "pyproject.tmpl",  # Template copied when pyproject.toml is missing
+    workspace: str = "",  # Workspace root; defaults to cwd ancestors or active venv parent
+    repos_file: str = "repos.txt",  # Shared repo list, read alongside its local counterpart
     workers: int = 64,  # Number of parallel clone, pull and dependency-update workers
     upgrade: bool = False,  # Force the once-daily dependency upgrade pass
     build_workers: int = os.cpu_count() or 1,  # Concurrent projects per build phase; defaults to CPU count
 ):
     "Pull the workspace baseline, clone missing shared/local repos, then pull projects and sync; upgrade Python deps daily and Rust toolchain/Cargo deps weekly."
     with _cli_errors():
-        root = _ws_root(workspace, repos_file, pyproject_file, template_file)
+        root = _ws_root(workspace, repos_file)
         repos_path = _resolve_path(root, repos_file)
-        pyproject_path = _resolve_path(root, pyproject_file)
-        template_path = _resolve_path(root, template_file)
         await _pull_workspace(root)
         entries = _load_repo_entries(repos_path, root)
         await _clone_repos(entries, workers)
-        repos = await _discover_ws_repos(root)
-    
-        if missing_repos := _update_repos_file(repos_path, repos): print(f"Added local repos: {', '.join(missing_repos)}")
-        entries = _load_repo_entries(repos_path, root)
-        ext_dirs = [d for _,d,_ in entries if d.resolve().parent != root.resolve()]
         merged = await _pull_changed([d for _,d,_ in entries], workers=workers)
         try:
-            _ensure_ws_pyproject(pyproject_path, template_path)
-            added_m, removed_m = _sync_ws_members(pyproject_path, root)
-            if added_m: print(f"Workspace members added: {', '.join(added_m)}")
-            if removed_m: print(f"Workspace members removed: {', '.join(removed_m)}")
-
-            added_proj, removed_proj = _sync_ws_pyproject(pyproject_path, template_path, _ws_projects(root), _external_projects(root, ext_dirs),
-                _repo_extras(root, entries))
-            if added_proj: print(f"Added workspace projects: {', '.join(added_proj)}")
-            if removed_proj: print(f"Removed workspace projects: {', '.join(removed_proj)}")
-            projects = _build_projects(root, repos_file)
-            _sync_build_backend(pyproject_path, projects)
-    
+            projects = _workspace_projects(root, entries)
             added_p, removed_p = cargo_setup(root)
             if added_p: print(f"Cargo patches added: {', '.join(added_p)}")
             if removed_p: print(f"Cargo patches removed: {', '.join(removed_p)}")
-    
+
             wasm_pkgs = _wasm_packages(root, repos_file)
             js_members = _js_dirs(root, repos_file)
             if wasm_pkgs: _check_rustup(wasm=True)
@@ -1478,10 +1357,11 @@ async def ws_sync(
             if cargo_up:
                 _rustup_update(root)
                 _cargo_update(root, workers=workers)
-            subprocess.run(["uv", "sync", "-U"] if up else ["uv", "sync"], check=True, cwd=root)
-            _write_pytest_pth(root)
+            native = [d for _,d,_ in projects if _is_maturin_native(d)]
+            venv = _active_venv(root, required=bool(projects))
+            if projects: subprocess.run(_install_cmd(root, venv, projects, upgrade=up), check=True, cwd=root)
+            if venv: _write_pytest_pth(venv)
             from .cargo import develop
-            native = [d.resolve() for _,d in projects if _is_maturin_native(d)]
             post_js = [d for d in native if _is_bin_with_js(d)]
             pre_js = [d for d in native if d not in post_js]
             _build_native_and_wasm(pre_js, wasm_pkgs, build_workers, env_fn=_sync_cargo_env)
@@ -1495,21 +1375,19 @@ async def ws_sync(
 @call_parse
 async def ws_add(
     repo: str,  # Repo to add (owner/repo to clone), or an existing local folder (a path outside the workspace stays where it is)
-    workspace: str = "",  # Workspace root; defaults to active venv parent when available
+    workspace: str = "",  # Workspace root; defaults to cwd ancestors or active venv parent
     repos_file: str = "repos.txt",  # Repo list to update
-    pyproject_file: str = "pyproject.toml",  # Workspace pyproject to update
-    template_file: str = "pyproject.tmpl",  # Template copied when pyproject.toml is missing
     workers: int = 64,  # Number of parallel workers
 ):
     "Add a personal repo to the local list (a local folder resolves via its origin remote), then run ws-sync."
-    root = _ws_root(workspace, repos_file, pyproject_file, template_file)
+    root = _ws_root(workspace, repos_file)
     repos_path = _resolve_path(root, repos_file)
     repo, local, location = _resolve_add_target(root, repo)
-    added = _update_repos_file(repos_path, [f"{repo} {location}" if location else repo])
+    added = _add_repo(repos_path, f"{repo} {location}" if location else repo)
     if added: print(f"Added repo: {repo}")
     else: print(f"Repo already present: {repo}")
     if not local: print(await _clone_one(repo, root/_repo_dir(repo)))
-    await ws_sync(str(root), repos_file, pyproject_file, template_file, workers=workers)
+    await ws_sync(str(root), repos_file, workers=workers)
 
 def _is_repo_spec(repo: str) -> bool:
     repo = repo.strip().rstrip("/").removesuffix(".git")
@@ -1542,17 +1420,6 @@ def _resolve_add_target(root: Path, repo: str) -> tuple[str, bool, str|None]:
         raise SystemExit(f"{d.name} has no pyproject.toml, Cargo.toml or package.json: scaffold the project first, then re-run ws-add")
     return parsed, True, None
 
-def _resolve_removal_target(root: Path, repo: str, repos_path: Path) -> str:
-    "Canonical owner/repo for `repo`, matching an existing folder name when `repo` isn't a valid spec."
-    if _is_repo_spec(repo): return _normalize_repo(repo)
-    if not (root/repo).is_dir(): return _normalize_repo(repo)  # invalid spec and no such folder: raise
-    for r,d,_ in _load_repo_entries(repos_path, root):
-        if _repo_dir(r).casefold() == repo.casefold(): return r
-    if (root/repo/".git").exists():
-        url = Git(root/repo).remote("get-url", "origin", mute_errors=True)
-        if url and (parsed := _parse_github_repo(url)): return parsed
-    return repo
-
 def _resolve_repo_dir(root: Path, repo: str) -> Path:
     root = root.resolve()
     d = root/_repo_dir(repo)
@@ -1573,39 +1440,33 @@ def _repo_safety_issues(d: Path) -> list[str]:
 def ws_remove(
     repo: str,  # Repo to remove, e.g. owner/repo or a local folder name
     *repos: str,  # Additional repos to remove
-    workspace: str = "",  # Workspace root; defaults to active venv parent when available
-    repos_file: str = "repos.txt",  # Repo list to update
-    pyproject_file: str = "pyproject.toml",  # Workspace pyproject to update
-    template_file: str = "pyproject.tmpl",  # Template copied when pyproject.toml is missing
+    workspace: str = "",  # Workspace root; defaults to cwd ancestors or active venv parent
+    repos_file: str = "repos.txt",  # Shared repo list, read alongside its local counterpart
 ):
-    "Remove personal repos and their local metadata; shared baseline members cannot be removed."
-    root = _ws_root(workspace, repos_file, pyproject_file, template_file)
+    "Remove listed repos from both lists, uninstall their editable packages, and ask before deleting each checkout."
+    root, entries = _ws_entries(workspace, repos_file)
     repos_path = _resolve_path(root, repos_file)
-    pyproject_path = _resolve_path(root, pyproject_file)
     local_path = _local_repos_path(repos_path)
-    baseline = {_repo_key(r) for r in _load_repos(repos_path)}
-    local = {_repo_key(r) for r in _load_repos(local_path)}
-    entries = _load_repo_entries(repos_path, root)
     targets = {}
-    for repo in (repo, *repos):
-        repo = _resolve_removal_target(root, repo, repos_path)
-        key = _repo_key(repo)
-        if key in baseline: raise SystemExit(f'{repo} belongs to the shared baseline: edit {repos_path} deliberately to remove it')
+    for arg in (repo, *repos):
+        key = _repo_key(_parse_github_repo(arg) or arg)
+        matches = [(r, d) for r, d, _ in entries if key in (_repo_key(r), _repo_dir(r).casefold())]
+        if not matches: raise SystemExit(f"Repo not listed: {arg}")
+        if len(matches) > 1: raise SystemExit(f"Ambiguous repo: {arg}. Specify owner/repo.")
+        repo, location = matches[0]
         d = _resolve_repo_dir(root, repo)
-        for r,location,_ in entries:
-            if _repo_key(r) == key and location.resolve() != d:
-                raise SystemExit(f'Refusing to remove {repo}: custom checkout location {location}; manage it explicitly')
+        if location.resolve() != d: raise SystemExit(f'Refusing to remove {repo}: custom checkout location {location}; manage it explicitly')
         if d in targets: continue
-        if not d.exists() and key not in local: raise SystemExit(f"Nothing to remove for {repo}")
         if d.exists() and (issues := _repo_safety_issues(d)):
             raise SystemExit("Refusing to remove:\n" + "\n".join(f"  - {i}" for i in issues))
-        name = _read_pyproject_name(d/"pyproject.toml") if (d/"pyproject.toml").exists() else None
-        targets[d] = repo, name or d.name
+        targets[d] = repo, _project_name(d)
+    venv = _active_venv(root, required=False)
+    pkg_names = []
     for d,(repo,name) in targets.items():
-        _remove_from_repos_file(local_path, repo)
-        _remove_from_pyproject(pyproject_path, [name], [d.name])
+        for path in (repos_path, local_path): _remove_from_repos_file(path, repo)
+        if venv and name and _editable_owned_by(venv, name, d): pkg_names.append(name)
         if d.exists():
             try: ans = input(f"Remove directory {d}? [y/N] ")
             except EOFError: ans = ""
             if ans.strip().lower() in ("y", "yes"): shutil.rmtree(d)
-    subprocess.run(["uv", "sync"], check=True, cwd=root)
+    if pkg_names and venv: _uninstall_packages(venv, pkg_names)

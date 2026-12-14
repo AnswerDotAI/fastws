@@ -5,8 +5,6 @@ import fastws.core as core
 os.environ.update(GIT_AUTHOR_NAME='fastws', GIT_AUTHOR_EMAIL='fastws@example.com',
     GIT_COMMITTER_NAME='fastws', GIT_COMMITTER_EMAIL='fastws@example.com')
 
-WS_META = '[project]\nname = "uvws"\ndependencies = [\n    "repo1pkg",\n    "repo2pkg",\n    "keeppkg",\n]\n\n[tool.uv.sources]\nrepo1pkg = { workspace = true }\nrepo2pkg = { workspace = true }\nkeeppkg = { workspace = true }\n'
-
 
 def mk_repo(d, origin=None):
     "Real git repo at `d`, committing any existing files; with `origin`, a bare remote with main pushed"
@@ -44,10 +42,6 @@ def test_repos_file_roundtrip():
         ('jph00/private', core.Path('~/private').expanduser(), {'docs'}),
         ('fastai/fastai', root/'sub'/'dir', set())]
 
-    added = core.filter_new_repos([core._parse_repo_line(l)[0] for l in base_lines], ['answerdotai/fastws', 'jph00/private', 'fastai/new[dev]'])
-    assert added == ['fastai/new[dev]']
-    assert core.parse_repo_entries([('repos.txt', base_lines), ('repos-local.txt', added)], root)[-1] == ('fastai/new', root/'new', {'dev'})
-
     assert core.remove_repo_line('fastai/new[dev]\n', 'FASTAI/new') == ('', True)
     assert core.remove_repo_line(base, 'AnswerDotAI/gone') == (base, False)
 
@@ -70,41 +64,26 @@ def test_invalid_repo_extras(entry):
     with pytest.raises(SystemExit, match='Invalid repo entry'): core._parse_repo_line(entry)
 
 
-def test_sync_extras_preserves_constraints_markers_and_unrelated_settings():
-    text = '''[project]
-name = "ws"
-dependencies = ['My_Pkg[old]>=1; python_version >= "3.10"', "other[keep]"]
-[tool.uv.sources]
-My_Pkg = { path = "../somewhere", editable = true }
-'''
-    for extras in ({'dev', 'test'}, set()):
-        text, _, removed = core.sync_ws_pyproject_toml(text, ['my-pkg'], extras={'my-pkg': extras})
-        assert removed == []
-        data = core.tomllib.loads(text)
-        dep, other = data['project']['dependencies']
-        req = core.Requirement(dep)
-        assert req.extras == extras and str(req.specifier) == '>=1' and str(req.marker) == 'python_version >= "3.10"'
-        assert other == 'other[keep]' and len(data['project']['dependencies']) == 2
-        assert data['tool']['uv']['sources'] == {'My_Pkg': {'path': '../somewhere', 'editable': True}}
+def test_workspace_discovery_and_config(tmp_path):
+    ws, ext, group = tmp_path/'ws', tmp_path/'ext', tmp_path/'group'
+    (ws/'app'/'src').mkdir(parents=True)
+    (ws/'repos.txt').write_text(f'org/app[dev]\norg/skipme\norg/group {group}\norg/tmpl\n')
+    (ws/'repos-local.txt').write_text('ORG/app[test]\n')
+    (ws/'fastws.toml').write_text('exclude = ["skipme"]\nrelease_exclude = ["app"]\n')
+    for d, name in ((ws/'app', 'my-app'), (ws/'skipme', 'skip-pkg'), (ws/'unlisted', 'unlisted'), (ws/'tmpl', '{repo}'),
+                    (ext, 'ext-pkg'), (group/'child', 'nested')):
+        d.mkdir(parents=True, exist_ok=True)
+        (d/'pyproject.toml').write_text(f'[project]\nname = "{name}"\n')
 
-
-def test_sync_ws_pyproject_prunes_stale_and_renamed_sources():
-    text = '''[project]
-name = "ws"
-dependencies = ["solvecdp[dev]", "oldext", "moved>=1", "pytest>=8", "custom"]
-[tool.uv.sources]
-solvecdp = { workspace = true }
-oldext = { path = "../ext/pkg", editable = true }
-moved = { workspace = true }
-custom = { git = "https://example.com/custom.git" }'''
-    exts = [('newext', '../ext/pkg'), ('moved', '../moved')]
-    updated, added, removed = core.sync_ws_pyproject_toml(text, ['solvelink'], externals=exts)
-    assert added == ['solvelink', 'newext', 'moved'] and removed == ['solvecdp', 'oldext']
-    data = core.tomllib.loads(updated)
-    assert data['project']['dependencies'] == ['moved>=1', 'pytest>=8', 'custom', 'solvelink', 'newext']
-    assert data['tool']['uv']['sources'] == dict(custom=dict(git='https://example.com/custom.git'),
-        solvelink=dict(workspace=True), newext=dict(path='../ext/pkg', editable=True), moved=dict(path='../moved', editable=True))
-    assert core.sync_ws_pyproject_toml(updated, ['solvelink'], externals=exts) == (updated, [], [])
+    assert core._ws_root(start=ws/'app'/'src') == ws.resolve()
+    assert core._fastws_cfg(ws) == {'exclude': ['skipme'], 'release_exclude': ['app']}
+    assert core._add_repo(ws/'repos.txt', f'org/ext[docs] {ext}')
+    assert not core._add_repo(ws/'repos.txt', 'ORG/ext')
+    assert core._workspace_projects(*core._ws_entries(ws)) == [
+        ('my-app', (ws/'app').resolve(), {'dev', 'test'}),
+        ('ext-pkg', ext.resolve(), {'docs'}),
+    ]
+    assert ws/'skipme' not in core._repo_roots(ws)
 
 @pytest.mark.skipif(os.name == 'nt', reason='Unix shell wrapper test')
 def test_rustc_wrapper_preserves_custom_and_migrates_legacy(tmp_path):
@@ -141,46 +120,27 @@ def test_rustc_wrapper_preserves_custom_and_migrates_legacy(tmp_path):
     assert script.exists()
 
 
-def test_remove_from_pyproject():
-    text = '[project]\nname = "uvws"\ndependencies = [\n    "alpha",\n    "mytool",\n]\n\n[tool.uv.workspace]\nmembers = ["alpha", "keep"]\n\n[tool.uv.sources]\nalpha = { workspace = true }\nmytool = { path = "../private/mytool", editable = true }\n'
-    content, removed = core.remove_from_pyproject_toml(text, ['Alpha'], ['alpha'])
-    assert removed == ['alpha']  # case-insensitive
-    assert 'alpha' not in content
-    assert '"keep"' in content
-    assert 'mytool = { path = "../private/mytool", editable = true }' in content  # path sources survive
-
-
-def test_sync_ws_members():
-    text = '[project]\nname = "ws"\n\n[tool.uv.workspace]\nmembers = ["./*", "nested/pkg"]\nexclude = ["_priv", "rustonly"]\n\n[tool.fastws]\nexclude = ["skipme"]\n'
-    assert core._is_placeholder('{repo}') and not core._is_placeholder('good')
-    updated, added, removed = core.sync_ws_members_toml(text, ['good', 'skipme', '_priv'])
-    ws = core.tomllib.loads(updated)['tool']['uv']['workspace']
-    assert ws == {'members': ['nested/pkg', 'good']}
-    assert added == ['good'] and removed == ['./*']
-    assert core.sync_ws_members_toml(updated, ['good', 'skipme', '_priv']) == (updated, [], [])
-
-
-def test_ws_remove_refuses_unsafe_repos(tmp_path):
-    (tmp_path/'repos.txt').write_text('AnswerDotAI/keep\n')
-    local = tmp_path/'repos-local.txt'
-    local.write_text('AnswerDotAI/repo1\nAnswerDotAI/repo2\norg/external ../external\n')
-    (tmp_path/'pyproject.toml').write_text(WS_META)
+def test_ws_remove(tmp_path):
+    shared, local = tmp_path/'repos.txt', tmp_path/'repos-local.txt'
+    shared.write_text('org/repo1\norg/team\norg/both\n')
+    local.write_text('org/repo2\norg/mine\nORG/both[dev]\norg/external ../external\n')
     repo, repo2 = tmp_path/'repo1', tmp_path/'repo2'
     for d in repo, repo2:
         d.mkdir()
         (d/'pyproject.toml').write_text(f'[project]\nname = "{d.name}pkg"\n')
         g = mk_repo(d, origin=tmp_path/'origins'/d.name)
-    with pytest.raises(SystemExit, match='baseline'): core.ws_remove('repo1', 'AnswerDotAI/keep', workspace=str(tmp_path))
-    with pytest.raises(SystemExit, match='location'): core.ws_remove('repo1', 'org/external', workspace=str(tmp_path))
+    with pytest.raises(SystemExit, match='not listed'): core.ws_remove('repo1', 'other/repo2', workspace=tmp_path)
+    with pytest.raises(SystemExit, match='location'): core.ws_remove('repo1', 'org/external', workspace=tmp_path)
 
     (repo2/'pyproject.toml').write_text('[project]\nname = "repo2pkg"\nversion = "1"\n')
-    with pytest.raises(SystemExit, match='uncommitted'): core.ws_remove('repo1', 'repo2', workspace=str(tmp_path))
+    with pytest.raises(SystemExit, match='uncommitted'): core.ws_remove('repo1', 'repo2', workspace=tmp_path)
     g.commit('-a', m='ahead')
-    with pytest.raises(SystemExit, match='unpushed'): core.ws_remove('repo1', 'repo2', workspace=str(tmp_path))
+    with pytest.raises(SystemExit, match='unpushed'): core.ws_remove('repo1', 'repo2', workspace=tmp_path)
     assert repo.exists() and repo2.exists()
-    assert local.read_text() == 'AnswerDotAI/repo1\nAnswerDotAI/repo2\norg/external ../external\n'
-    assert (tmp_path/'pyproject.toml').read_text() == WS_META
-    assert (tmp_path/'repos.txt').read_text() == 'AnswerDotAI/keep\n'
+
+    core.ws_remove('team', 'org/mine', 'both', 'org/both', workspace=tmp_path)
+    assert shared.read_text() == 'org/repo1\n'
+    assert local.read_text() == 'org/repo2\norg/external ../external\n'
 
 
 def test_sync_cargo_patches_generates_and_preserves():
@@ -236,16 +196,6 @@ def test_sync_ws_pnpm_workspace_and_package_json():
 
     out = core.merge_ws_package_json(out, {'packageManager': 'pnpm@10.34.9', 'devDependencies': {'vite-plus': '1.7.0'}}, toolchain=tc)
     assert out['devDependencies'] == {'keep': '1', 'vite-plus': '1.7.0'}
-
-
-def test_sync_build_backend():
-    ws = '[project]\nname = "ws"\n\n[tool.uv.config-settings-package]\na = { "maturin.build-args" = ["--features", "x"] }\nb = { metadata-only = "1", custom = "yes" }\ngone = { metadata-only = "1" }\n'
-    uv = core.tomllib.loads(core.sync_build_backend_toml(ws, ['a']))['tool']['uv']
-    assert uv['no-build-isolation-package'] == ['a']
-    assert uv['config-settings-package'] == {'a': {'maturin.build-args': ['--features', 'x'], 'metadata-only': '1'}, 'b': {'custom': 'yes'}}
-    ws2 = '[project]\nname = "ws"\n\n[tool.uv]\nno-build-isolation-package = ["a"]\n\n[tool.uv.config-settings-package]\na = { metadata-only = "1" }\n'
-    uv = core.tomllib.loads(core.sync_build_backend_toml(ws2, []))['tool']['uv']
-    assert uv['no-build-isolation-package'] == [] and 'config-settings-package' not in uv
 
 
 def test_parse_remote_merged_pr():
