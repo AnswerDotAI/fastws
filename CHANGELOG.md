@@ -1,5 +1,13 @@
 <!-- do not remove -->
 
+## 0.0.45
+
+### New Features
+
+- Replace generated workspace pyproject.toml/uv sync with additive editable installs, fastws.toml config, and clean venv setup ([#76](https://github.com/AnswerDotAI/fastws/issues/76))
+- Use local-disk sccache wrapper at .cargo/sccache, remove R2 support, and build native and wasm targets concurrently ([#74](https://github.com/AnswerDotAI/fastws/issues/74))
+
+
 ## 0.0.44
 
 - fix sccache
