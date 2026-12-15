@@ -345,29 +345,34 @@ async def _remote_heads(refs) -> list[tuple[str|None, dict|None]]:
     res = await gql.batch(_repo_query(gql, s, b, cp) for s, b, cp in refs)
     return [_parse_remote(r, b) for (_, b, _), r in zip(refs, res)]
 
+async def _repo_sync_info(d: Path):
+    "Return `(spec, branch, tracking_oid, behind, off_default)` for a GitHub repo, or `None` if unchecked."
+    try:
+        g = Git(d, sync=False, raise_exc=True)
+        spec = _parse_github_repo(await g.remote("get-url", "origin"))
+        branch = await g.current_branch
+        if not spec or not branch: return None
+        revs = await g.rev_parse("HEAD", f"origin/{branch}", mute_errors=True, raise_exc=False)
+        head, local = str(revs).splitlines() if revs else (None, None)
+        n_behind = await g.rev_list("--count", f"HEAD..origin/{branch}", mute_errors=True, raise_exc=False) if local and head != local else None
+        behind = bool(n_behind and int(str(n_behind)))
+        dref = await g.symbolic_ref("--short", "refs/remotes/origin/HEAD", mute_errors=True, raise_exc=False)
+        default = str(dref).removeprefix("origin/") if dref else ""
+        return (spec, branch, local, behind, branch != default)
+    except Exception: return None
+
 async def _changed_dirs(dirs: list[Path]) -> tuple[list[Path], list[tuple[Path, str, int, str]]]:
-    "Dirs whose GitHub origin has moved past the local tracking ref (plus unchecked dirs), and merged-PR warnings."
-    async def info(d):
-        try:
-            g = Git(d, sync=False, raise_exc=True)
-            spec = _parse_github_repo(await g.remote("get-url", "origin"))
-            branch = await g.current_branch
-            if not spec or not branch: return None
-            local = await g.rev_parse(f"origin/{branch}", mute_errors=True, raise_exc=False)
-            dref = await g.symbolic_ref("--short", "refs/remotes/origin/HEAD", mute_errors=True, raise_exc=False)
-            default = str(dref).removeprefix("origin/") if dref else ""
-            return (spec, branch, str(local) or None, branch != default)
-        except Exception: return None
+    "Dirs whose local branch is behind `origin/{branch}` or whose GitHub origin has moved past it (plus unchecked dirs), and merged-PR warnings."
     infos = [None]*len(dirs)
-    async for i, r in parallel_async_gen(info, dirs, n_workers=32): infos[i] = r
+    async for i, r in parallel_async_gen(_repo_sync_info, dirs, n_workers=32): infos[i] = r
     known = [(d, i) for d, i in zip(dirs, infos) if i]
     unknown = [d for d, i in zip(dirs, infos) if not i]
     if not known: return dirs, []
-    remotes = await _remote_heads([(s, b, cp) for _, (s, b, _, cp) in known])
+    remotes = await _remote_heads([(s, b, cp) for _, (s, b, _, _, cp) in known])
     changed, merged = [], []
-    for (d, (_, b, local, _)), (oid, pr) in zip(known, remotes):
+    for (d, (_, b, local, behind, _)), (oid, pr) in zip(known, remotes):
         if pr: merged.append((d, b, pr["number"], pr["baseRefName"]))
-        if (not local or oid != local) and not (pr and oid is None): changed.append(d)
+        if (not local or behind or oid != local) and not (pr and oid is None): changed.append(d)
     return changed + unknown, merged
 
 def _warn_merged(merged):
