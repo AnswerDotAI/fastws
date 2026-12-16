@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.0.46
+
+### New Features
+
+- Pass editable requirements to uv pip install via stdin (-r -) to avoid reinstalling unchanged projects ([#77](https://github.com/AnswerDotAI/fastws/issues/77))
+
+
 ## 0.0.45
 
 ### New Features
