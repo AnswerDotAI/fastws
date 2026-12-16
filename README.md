@@ -64,7 +64,7 @@ AnswerDotAI/fastws[dev]
 owner/repo[dev,test] ~/somewhere
 ```
 
-These select `[project.optional-dependencies]`, not `[dependency-groups]`. Sync passes each project path with its selected extras directly to the editable installer (`-e path[dev,test]`).
+These select `[project.optional-dependencies]`, not `[dependency-groups]`. Sync includes the selected extras in each editable requirement (`-e path[dev,test]`).
 
 Extras from duplicate entries in `repos.txt` and `repos-local.txt` are combined. For example, a personal `AnswerDotAI/fastws[dev]` entry adds development extras to a shared `AnswerDotAI/fastws` entry. Put personal extra selections in `repos-local.txt`.
 
@@ -277,7 +277,13 @@ Each sync updates `packages` in the root `pnpm-workspace.yaml` (creating it with
 
 When JavaScript workspace members are present, `ws-sync` reads `vp toolchain --json -g`, writes `devDependencies["vite-plus"]` to `package.json`, sets matching `vite@*` and `vitest@*` entries under `overrides` in `pnpm-workspace.yaml`, and adds those toolchain packages to `minimumReleaseAgeExclude` when `minimumReleaseAge` is enabled. Optional tracked `pnpm-workspace.shared.yaml` and `package.json.shared` files are merged on top on every sync. Object-valued fields merge one level deep, shared values win conflicts, and arrays replace rather than concatenate. Unrelated local settings remain; removing a shared key does not delete its local value. Use these files to declare `packageManager`, `devEngines.runtime`, shared policies such as `allowBuilds`, or explicit Vite+ overrides.
 
-Sync installs the selected Python projects (with merged extras) in one additive editable install into the active virtual environment (refusing if `<root>/.venv` exists and differs from the active venv). Fastws inspects `include-system-site-packages` in the active venv's `pyvenv.cfg` to choose the installer: `python -m pip install -C metadata-only=1 -C editable_mode=compat` when inheriting system site-packages, and `uv pip install` otherwise. Under `uv`, fastws passes `--config-settings-package <pkg>:metadata-only=1` (plus `--no-build-isolation-package <pkg>` when running inside that venv with `maturin` installed) for projects using `fastws.build_backend`, passes `-C editable_mode=compat` unless `uv.toml` already sets `editable_mode`, and passes `--overrides overrides.txt` when present. Unrelated personal packages installed with `pip install` or `uv pip install` remain untouched.
+Sync installs the selected Python projects and their merged extras as editables in one command. It leaves unrelated packages in the active virtual environment untouched. If `<root>/.venv` exists and differs from the active environment, sync refuses to install.
+
+Fastws sends one `-e path[extras]` line per project to `uv pip install -r -` on stdin. Passing the same paths directly on the command line forces uv to reinstall every project. With `-r -`, uv can skip unchanged projects.
+
+For projects using `fastws.build_backend`, fastws passes `--config-settings-package <pkg>:metadata-only=1` and, when running inside the target venv with `maturin` installed, `--no-build-isolation-package <pkg>`. Fastws passes `-C editable_mode=compat` unless `uv.toml` already sets `editable_mode`, and `--overrides overrides.txt` when present.
+
+If the active venv's `pyvenv.cfg` sets `include-system-site-packages = true`, fastws uses `python -m pip install -C metadata-only=1 -C editable_mode=compat` instead, with each `-e` requirement on the command line.
 
 After the editable install, fastws writes `_fastws_pytest.pth` into the target venv's `site-packages` to default `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`, keeping pytest plugins installed for one repo from leaking into others. Repos enable the plugins they need via `-p` in `addopts` (override for a run with `PYTEST_DISABLE_PLUGIN_AUTOLOAD=""`).
 

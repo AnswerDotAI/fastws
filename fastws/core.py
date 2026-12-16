@@ -212,13 +212,14 @@ def _uv_sets_editable_mode(root: Path) -> bool:
         if "editable_mode" in (data.get("config-settings") or {}) or "editable_mode" in (data.get("pip", {}).get("config-settings") or {}): return True
     return False
 
-def _install_cmd(root: Path, venv: Path, projects, *, upgrade: bool = False) -> list[str]:
-    "One additive editable install command (`pip` when inheriting system site-packages, `uv pip` otherwise)."
+def _install_cmd(root: Path, venv: Path, projects, *, upgrade: bool = False) -> tuple[list[str], str|None]:
+    "Return the editable install command and its stdin."
     from .build_backend import METADATA_ONLY
     py = str(_venv_python(venv))
-    editables = [arg for _, d, extras in projects for arg in ("-e", f"{d}[{','.join(sorted(extras))}]" if extras else str(d))]
+    specs = [f"{d}[{','.join(sorted(extras))}]" if extras else str(d) for _, d, extras in projects]
     if _uses_system_site_packages(venv):
-        return [py, "-m", "pip", "install", "-C", f"{METADATA_ONLY}=1", "-C", "editable_mode=compat", *editables]
+        editables = [arg for spec in specs for arg in ("-e", spec)]
+        return [py, "-m", "pip", "install", "-C", f"{METADATA_ONLY}=1", "-C", "editable_mode=compat", *editables], None
     cmd = ["uv", "pip", "install", "--python", py]
     if not _uv_sets_editable_mode(root): cmd += ["-C", "editable_mode=compat"]
     if upgrade: cmd.append("-U")
@@ -230,7 +231,8 @@ def _install_cmd(root: Path, venv: Path, projects, *, upgrade: bool = False) -> 
         for pkg in backend_pkgs:
             cmd += ["--config-settings-package", f"{pkg}:{METADATA_ONLY}=1"]
             if use_no_iso: cmd += ["--no-build-isolation-package", pkg]
-    return cmd + editables
+    # uv forces a reinstall for each source tree passed directly on the command line.
+    return cmd + ["-r", "-"], "".join(f"-e {spec}\n" for spec in specs)
 
 def _editable_owned_by(venv: Path, name: str, d: Path) -> bool:
     "True when `name` is installed in `venv` as an editable checkout at `d`."
@@ -1359,7 +1361,9 @@ async def ws_sync(
                 _cargo_update(root, workers=workers)
             native = [d for _,d,_ in projects if _is_maturin_native(d)]
             venv = _active_venv(root, required=bool(projects))
-            if projects: subprocess.run(_install_cmd(root, venv, projects, upgrade=up), check=True, cwd=root)
+            if projects:
+                cmd, requirements = _install_cmd(root, venv, projects, upgrade=up)
+                subprocess.run(cmd, input=requirements, text=True, check=True, cwd=root)
             if venv: _write_pytest_pth(venv)
             from .cargo import develop
             post_js = [d for d in native if _is_bin_with_js(d)]
