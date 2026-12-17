@@ -1332,6 +1332,7 @@ async def ws_sync(
     "Pull the workspace baseline, clone missing shared/local repos, then pull projects and sync; upgrade Python deps daily and Rust toolchain/Cargo deps weekly."
     with _cli_errors():
         root = _ws_root(workspace, repos_file)
+        _active_venv(root, required=(root/".venv").is_dir())
         repos_path = _resolve_path(root, repos_file)
         await _pull_workspace(root)
         entries = _load_repo_entries(repos_path, root)
@@ -1385,6 +1386,7 @@ async def ws_add(
 ):
     "Add a personal repo to the local list (a local folder resolves via its origin remote), then run ws-sync."
     root = _ws_root(workspace, repos_file)
+    _active_venv(root, required=(root/".venv").is_dir())
     repos_path = _resolve_path(root, repos_file)
     repo, local, location = _resolve_add_target(root, repo)
     added = _add_repo(repos_path, f"{repo} {location}" if location else repo)
