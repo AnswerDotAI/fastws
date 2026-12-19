@@ -4,7 +4,6 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fastws-cli"
-dynamic = ["version"]
 description = "Fast workspace tools for multi-repo management"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -23,6 +22,7 @@ dependencies = [
   "pyyaml",
   "maturin>=1.13,<2.0",
 ]
+version = "0.0.47"
 
 [project.optional-dependencies]
 dev = [
@@ -61,9 +61,6 @@ Documentation = "https://AnswerDotAI.github.io/fastws/"
 
 [project.entry-points.fastship]
 fastws = "fastws._modidx:d"
-
-[tool.setuptools.dynamic]
-version = { attr = "fastws.__version__" }
 
 [tool.setuptools.packages.find]
 include = ["fastws"]
