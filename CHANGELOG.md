@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.0.48
+
+### New Features
+
+- Support checkout paths and extras in ws-add, fix release selection and speed up Cargo sync ([#80](https://github.com/AnswerDotAI/fastws/pull/80)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.47
 
 ### New Features
