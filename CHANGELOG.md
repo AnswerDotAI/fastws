@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.0.47
+
+### New Features
+
+- Use nlines for detailed ws-status views (--summary, --dirs, --stat) with categorized edit count tables ([#79](https://github.com/AnswerDotAI/fastws/issues/79))
+
+
 ## 0.0.46
 
 ### New Features
