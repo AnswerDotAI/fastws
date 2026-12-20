@@ -57,11 +57,11 @@ AnswerDotAI/fastcore
 jph00/private ~/private
 ```
 
-Select Python extras by attaching brackets to the repo name, before any checkout location:
+Select Python extras by attaching brackets to the repo name, without spaces inside the brackets. The first whitespace separates the repo and extras from the checkout path, which may contain spaces:
 
 ```text
 AnswerDotAI/fastws[dev]
-owner/repo[dev,test] ~/somewhere
+owner/repo[dev,test] ~/my projects/repo
 ```
 
 These select `[project.optional-dependencies]`, not `[dependency-groups]`. Sync includes the selected extras in each editable requirement (`-e path[dev,test]`).
@@ -328,7 +328,7 @@ Add a repo to `repos-local.txt`, then run `ws-sync`. Repos already in either lis
 
 The argument determines how fastws locates the checkout:
 
-- `owner/repo` clones the repository.
+- `owner/repo` clones the repository. For extras or a checkout path, pass a `repos.txt` entry as one argument, e.g. `ws-add 'owner/repo[dev,test] ~/my projects/repo'`.
 - An existing folder directly under the workspace root uses its `origin` remote to resolve `owner/repo`. It needs a `pyproject.toml`, `Cargo.toml` or `package.json`; Rust-only and JavaScript-only projects need no Python scaffold. The command reports missing project metadata, Git repo or GitHub origin.
 - A path outside the workspace root leaves the checkout in place and records its location in the local list. Only a root `pyproject.toml` can supply an editable Python project.
 

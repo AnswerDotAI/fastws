@@ -14,7 +14,7 @@ Cargo command failures raise `subprocess.CalledProcessError` with Cargo's standa
 __all__ = ["develop", "post_develop", "build", "stage_binaries", "cargo", "settings", "members", "sources", "replace", "ConfigError"]
 
 import json, os, re, shutil, subprocess, sys, sysconfig
-from fastcore.xtras import Path
+from fastcore.xtras import Path, loads_jsonl
 
 """## Building and installing artifacts
 
@@ -96,9 +96,9 @@ def build(
     "Build with Cargo and return the compiler artifacts of the workspace's packages."
     root = Path(root).expanduser()
     cfg = settings(root)['maturin']
-    base_env = os.environ | (env or {})
-    if zig: target = _zig_target(target, manylinux, base_env)
-    cmd = ['zigbuild' if zig else 'build', '--manifest-path', str((root/'Cargo.toml').resolve()), '--message-format=json-diagnostic-short']
+    cmd, env = _cargo_command('zigbuild' if zig else 'build', '--manifest-path', str((root/'Cargo.toml').resolve()),
+        '--message-format=json-diagnostic-short', env=env, root=root)
+    if zig: target = _zig_target(target, manylinux, env)
     if library: cmd.append('--lib')
     if binaries: cmd.append('--bins')
     if profile := profile or cfg.get('profile'): cmd += ['--profile', profile]
@@ -106,12 +106,11 @@ def build(
     if features := features or cfg.get('features'): cmd += ['--features', features if isinstance(features, str) else ','.join(features)]
     for flag, active in [('all-features', all_features), ('no-default-features', no_default_features)]:
         if active or cfg.get(flag): cmd.append('--' + flag)
-    extra, maturin_env = _maturin_flags(target, base_env) if for_maturin else ([], None)
-    cmd, env = _cargo_command(*cmd, *extra, env=maturin_env or env, root=root)
+    if for_maturin: _maturin_flags(cmd, env, target)
     result = subprocess.run(cmd, cwd=root, stdout=subprocess.PIPE, text=True, env=env)
     if log := env.get('FASTWS_CARGO_LOG'):
         with Path(log).expanduser().open('a') as capture: capture.write(result.stdout)
-    messages = [json.loads(line) for line in result.stdout.splitlines()]
+    messages = loads_jsonl(result.stdout, name='cargo')
     pkg_names = {}
     for m in messages:
         if m.get('reason') != 'compiler-message': continue
@@ -179,7 +178,8 @@ def _cargo_command(*args, env=None, root=None):
     configured = cfg.get('cargo')
     executable = str(workspace/Path(configured).expanduser()) if configured else 'cargo'
     if 'cargo-target-dir' in cfg: environment.setdefault('CARGO_TARGET_DIR', str(workspace/Path(cfg['cargo-target-dir']).expanduser()))
-    return [executable, *args], environment | {'CARGO': executable}
+    environment['CARGO'] = executable
+    return [executable, *args], environment
 
 
 
@@ -206,19 +206,21 @@ def sources(
     return res
 
 
-def _maturin_flags(target, env):
-    "Maturin's macOS linker flags without replacing existing compiler flags."
+# chkstyle: ignore
+def _maturin_flags(cmd, env, target):
+    "Match maturin's macOS linker flags so staged binaries and the extension reuse compiled dependencies."
     target = target or env.get('CARGO_BUILD_TARGET')
-    if not (target.endswith('-apple-darwin') if target else sys.platform == 'darwin'): return [], None
+    if not (target.endswith('-apple-darwin') if target else sys.platform == 'darwin'): return
     link_args = ['link-arg=-undefined', 'link-arg=dynamic_lookup']
     if 'CARGO_ENCODED_RUSTFLAGS' in env: flags = env['CARGO_ENCODED_RUSTFLAGS'].split('\x1f') if env['CARGO_ENCODED_RUSTFLAGS'] else []
     elif 'RUSTFLAGS' in env: flags = env['RUSTFLAGS'].split()
     else:
         flags = [arg for flag in link_args for arg in ('-C', flag)]
-        return ['--config', 'build.rustflags=' + json.dumps(flags)], None
+        cmd += ['--config', 'build.rustflags=' + json.dumps(flags)]
+        return
     for flag in link_args:
         if flag not in flags and '-C'+flag not in flags: flags += ['-C', flag]
-    return [], dict(env, CARGO_ENCODED_RUSTFLAGS='\x1f'.join(flags))
+    env['CARGO_ENCODED_RUSTFLAGS'] = '\x1f'.join(flags)
 
 
 _MANYLINUX_ALIASES = dict(manylinux2014='2.17', manylinux2010='2.12', manylinux1='2.5')
@@ -233,16 +235,11 @@ def _glibc_version(manylinux):
     return f'{m[1]}.{m[2]}' if m else None
 
 
-def _host_triple(env=None):
-    out = subprocess.run(['rustc', '-vV'], capture_output=True, text=True, check=True, env=env).stdout
-    return next(l.split(':', 1)[1].strip() for l in out.splitlines() if l.startswith('host:'))
-
-
 def _zig_target(target, manylinux, env=None):
     t = target or (env or {}).get('CARGO_BUILD_TARGET')
     glibc = _glibc_version(manylinux)
     if not glibc: return t
-    if not t: t = _host_triple(env)
+    if not t: t = subprocess.run(['rustc', '--print', 'host-tuple'], capture_output=True, text=True, check=True, env=env).stdout.strip()
     return f'{t}.{glibc}' if '-linux-gnu' in t and not re.search(r'\.\d+\.\d+$', t) else t
 
 

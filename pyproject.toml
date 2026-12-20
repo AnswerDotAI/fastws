@@ -15,9 +15,9 @@ classifiers = [
 ]
 
 dependencies = [
-  "fastcore>=2.3.6",
+  "fastcore>=2.3.28",
   "fastgit>=0.1.6",
-  "ghapi>=2.0.6",
+  "ghapi>=2.1.9",
   "packaging",
   "pyyaml",
   "maturin>=1.13,<2.0",
