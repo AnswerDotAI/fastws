@@ -1,5 +1,5 @@
 import json, shutil, subprocess, tarfile, pytest, fastws.core as core
-from fastws.cargo import build, _zig_target
+from fastws.cargo import build, _maturin_flags, _zig_target
 from pathlib import Path
 
 
@@ -138,7 +138,7 @@ console.log('bundled app');
     assert not list(out.glob('.fastws-*'))
 
 
-@pytest.mark.parametrize('body, diagnostic', [('', ''), ('let unused = 1;', 'warning'), ('compile_error!("broken");', 'error')])
+@pytest.mark.parametrize('body, diagnostic', [('', ''), ('let unused = 1;', 'warning'), ('compile_error!("broken\u2028message");', 'error')])
 def test_build_diagnostics(tmp_path, capfd, monkeypatch, body, diagnostic):
     (tmp_path/'pyproject.toml').write_text('[tool.maturin]\n[tool.fastws]\ncargo = '+json.dumps(shutil.which('cargo'))+'\n')
     monkeypatch.delenv('UV_PROJECT_ENVIRONMENT', raising=False)
@@ -159,6 +159,12 @@ def test_build_diagnostics(tmp_path, capfd, monkeypatch, body, diagnostic):
     else: assert 'lib.rs:' not in stderr
 
 
+def test_maturin_flags_keep_encoded_arguments_and_avoid_duplicates():
+    flags = ['--cfg', 'label="a b"', '-Clink-arg=-undefined']
+    env = dict(CARGO_ENCODED_RUSTFLAGS='\x1f'.join(flags), RUSTFLAGS='-C opt-level=3')
+    cmd = []
+    _maturin_flags(cmd, env, 'aarch64-apple-darwin')
+    assert not cmd and env['CARGO_ENCODED_RUSTFLAGS'].split('\x1f') == flags + ['-C', 'link-arg=dynamic_lookup']
 
 def test_zig_target():
     t = 'x86_64-unknown-linux-gnu'

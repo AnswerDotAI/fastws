@@ -14,10 +14,11 @@ def _git(p, branch="main"):
 async def test_ws_status_stat_summary_root_unborn_and_upstream(tmp_path, capsys):
     ws = tmp_path / "ws"
     gw = _git(ws)
-    (ws / "repos.txt").write_text("o/big\no/unborn\no/binonly\no/feat\no/clean\n")
+    (ws / "repos.txt").write_text("o/big\no/unborn\no/binonly\no/feat\no/clean clean[1]\n")
     gw.add("repos.txt")
     gw.commit(m="ws init")
-    (ws / "notes.txt").write_text("root1\nroot2\n")
+    (ws / "clean1").mkdir()
+    (ws / "clean1/notes.txt").write_text("root1\nroot2\n")
 
     # big: tracked edit + rename + untracked text and binary
     gb = _git(ws / "big")
@@ -53,41 +54,37 @@ async def test_ws_status_stat_summary_root_unborn_and_upstream(tmp_path, capsys)
     gf.commit(am="ahead on develop")
 
     # clean: should not appear
-    gc = _git(ws / "clean")
-    (ws / "clean/c.txt").write_text("ok\n")
+    gc = _git(ws / "clean[1]")
+    (ws / "clean[1]/c.txt").write_text("ok\n")
     gc.add("."); gc.commit(m="init")
 
     # plain ws_status: filters member dirs from root, keeps leading space, detects non-main upstream
     await core.ws_status(workspace=str(ws))
     plain = capsys.readouterr().out
-    assert "=== ws ===" in plain and "?? notes.txt" in plain
-    assert "?? big/" not in plain and "=== clean ===" not in plain
+    assert "=== ws ===" in plain and "?? clean1/notes.txt" in plain
+    assert "?? big/" not in plain and "clean[1]" not in plain
     assert " M a.py" in plain
     assert "=== feat ===\nunpushed commits" in plain
 
-    # Detailed views include files with zero source edits.
-    await core.ws_status(workspace=str(ws), summary=True)
-    header,*rows = [l.split() for l in capsys.readouterr().out.splitlines() if l.strip()]
-    assert [r[0] for r in rows] == ['big', 'unborn', 'binonly', 'ws', 'feat']
-    big,unborn,binary,root,ahead = (dict(zip(header, row)) for row in rows)
-    assert big['Test']=='2' and big['Other']=='3'
-    assert big['??']=='2' and root['??']=='1'
-    assert unborn['Prod+']=='3'  # Compare the working tree with the empty tree, not the index.
-    assert binary['Files']=='1' and ahead['Status']=='unpushed'
+    repos = await core._status_repos(ws, "repos.txt", branches=False, detailed=True)
+    rows = [core._review_row(r, 'Repo') for r in repos]
+    assert [r['Repo'] for r in rows] == ['big', 'unborn', 'binonly', 'ws', 'feat']
+    big,unborn,binary,root,ahead = rows
+    assert big['Test']==2 and big['Other']==3
+    assert big['??']==2 and root['??']==1
+    assert unborn['Prod+']==3  # Compare the working tree with the empty tree, not the index.
+    assert binary['Files']==1 and ahead['Status']=='unpushed'
+    dirs = core._dir_rows(repos[0].files)
+    assert [r['Dir'] for r in dirs] == ['.', 'tests/', 'docs/']
+    assert dirs[0]['Docs']==1 and dirs[0]['Comments']==2 and dirs[0]['Strings']==0
+    assert dirs[1]['Files']==dirs[1]['??']==1
 
-    await core.ws_status(workspace=str(ws), dirs=True)
-    dirs_out = capsys.readouterr().out
-    big = dirs_out.split('=== big ===')[1].split('===')[0]
-    header,*rows = [line.split() for line in big.splitlines() if line.strip()]
-    assert header[-5:] == ['Strings', 'Docs', 'Comments', 'Files', '??']
-    assert [row[0] for row in rows] == ['.', 'tests/', 'docs/']
-    assert '=== binonly ===' in dirs_out and '=== feat ===' in dirs_out
-
-    await core.ws_status(workspace=str(ws), stat=True, branches=True)
-    stat = capsys.readouterr().out
-    assert 'old.txt -> docs/new.txt' in stat
-    assert '?? tests/t.py' in stat and '?? raw.bin' in stat and 'img.bin' in stat
-    assert 'ahead on develop' in stat
+    await core.ws_status(workspace=str(ws), summary=True, dirs=True, stat=True, branches=True)
+    out = capsys.readouterr().out
+    assert 'Other' in out and '=== binonly ===' in out and '=== feat ===' in out
+    assert 'old.txt -> docs/new.txt' in out
+    assert '?? tests/t.py' in out and '?? raw.bin' in out and 'img.bin' in out
+    assert 'ahead on develop' in out
 
 @pytest.mark.asyncio
 async def test_ws_branches_ignores_parent_git_for_non_git_member(tmp_path, capsys):

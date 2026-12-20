@@ -13,10 +13,11 @@ from pathlib import Path
 
 from fastcore.script import call_parse
 from fastcore.parallel import parallel_async
-from ghapi.core import APIError, GhApi, dep_closure, local_dep_graph
+from fastcore.xtras import repo_details
+from ghapi.core import GhApi, dep_closure, local_dep_graph
 from packaging.version import InvalidVersion, Version
 
-from .core import _fastws_cfg, _load_repo_entries, _resolve_path, _ws_root
+from .core import _fastws_cfg, _repo_dir, _ws_entries, _ws_root
 
 # Start-of-message regexes for commits that need no release (curation noise, CI config, docs regen)
 DEFAULT_SKIP = ["bump$", "Bump version to ", "meta", "auto", "README", "regen readme", "nbdev regen",
@@ -44,21 +45,26 @@ async def check_releases(
 
     Passing `project` (or running inside a member checkout) restricts the check to that package's transitive dependency closure, or to the package itself with `nodeps=True`. Repos listed in `fastws.toml` `release_exclude` (or `[tool.fastws].release_exclude`) are skipped.
     """
-    root = _ws_root(workspace)
-    repos = [r for r,_,_ in _load_repo_entries(_resolve_path(root, repos_file), root)]
-    excl = {e.casefold() for e in _fastws_cfg(root).get("release_exclude", [])}
-    repos = [r for r in repos if r.split("/")[-1].casefold() not in excl]
-    if project is None: project = _cwd_project(root, repos_file)
+    root, entries = _ws_entries(workspace, repos_file)
+    repos = _release_repos(root, entries, project, nodeps)
+    res = await parallel_async(check_release, repos, skip=_skip_pats(skip, root), return_exceptions=True)
+    return ReleaseReport(zip(repos.values(), res))
+
+def _release_repos(root, entries, project, nodeps):
+    "Map GitHub specs to display names, selecting dependencies by checkout path."
+    if project is None:
+        cwd = Path.cwd().resolve()
+        project = next((d.name for _,d,_ in entries if cwd.is_relative_to(d.resolve())), None)
     if nodeps and not project: raise SystemExit("nodeps requires a project: pass one, or run from inside a repo")
     if project:
         g = local_dep_graph(root)
         key = project.casefold()
         if key not in g: key = next((k for k, v in g.items() if v[0].casefold() == key), key)
         dirs = {g[key][0]} if nodeps else dep_closure(key, g)
-        repos = [r for r in repos if r.split("/")[-1] in dirs]
-    pats = _skip_pats(skip, root)
-    res = await parallel_async(check_release, repos, skip=pats, return_exceptions=True)
-    return ReleaseReport(zip([r.split("/")[-1] for r in repos], res))
+        paths = {(root/d).resolve() for d in dirs}
+        entries = [e for e in entries if e[1].resolve() in paths]
+    excl = {e.casefold() for e in _fastws_cfg(root).get("release_exclude", [])}
+    return {r:name for r,_,_ in entries if (name := _repo_dir(r)).casefold() not in excl}
 
 def _skip_pats(skip=None, root: Path|None = None) -> list[re.Pattern]:
     "Compiled skip patterns: defaults + `[tool.fastws].release_skip` from the workspace `fastws.toml` (or `pyproject.toml`) + `skip`."
@@ -79,40 +85,40 @@ async def check_release(
     skip=None, # Extra start-of-message regex, list of regexes, or precompiled `re.Pattern` list to ignore
 )->list[str]|None: # First lines of commits on the default branch since the newest release, or `None` when the repo has no releases
     "Return unreleased commit summaries for one GitHub repository."
-    owner, _, name = repo.rpartition("/")
-    api = GhApi(owner=owner or "AnswerDotAI", repo=name)
+    api = GhApi(*repo_details(repo, default_owner='AnswerDotAI'))
     tag = _newest_tag(await api.repos.list_releases(per_page=100))
     if tag is None: return None
-    try: cmp = await api.repos.compare_commits(basehead=f"{tag}...main")
-    except APIError:  # default branch isn't `main` (e.g. older repos on `master`)
-        branch = (await api.repos.get()).default_branch
-        cmp = await api.repos.compare_commits(basehead=f"{tag}...{branch}")
+    branch = await api.default_branch()
+    cmp = await api.repos.compare_commits(basehead=f"{tag}...{branch}")
     pats = skip if skip and isinstance(skip[0], re.Pattern) else _skip_pats(skip)
-    return [m for c in cmp.commits if not any(p.match(m := c.commit["message"].splitlines()[0]) for p in pats)]
+    headlines = (c.commit["message"].splitlines()[0] for c in cmp.commits)
+    return [m for m in headlines if not any(p.match(m) for p in pats)]
+
+def _release_block(repo, pending):
+    if isinstance(pending, Exception): return f"{repo}: ERROR {pending}"
+    commits = "\n".join(f"  - {m}" for m in pending)
+    return f"{repo} ({len(pending)} unreleased):\n{commits}"
 
 class ReleaseReport(list):
     r"""Rows of `(repo, pending)` where `pending` is a list of commit summaries, `None` (no releases), or an `Exception`.
+
+    `.details` keeps rows with unreleased commits or errors in input order. `.no_releases` and `.up_to_date` list the remaining repo names.
 
     ```{python}
     repr(ReleaseReport([('fastcore', ['Fix edge case']), ('fastship', []), ('newpkg', None)]))
     ```
     """
+    @property
+    def details(self): return [(r,p) for r,p in self if isinstance(p, Exception) or p]
+
+    @property
+    def no_releases(self): return [r for r,p in self if p is None]
+
+    @property
+    def up_to_date(self): return [r for r,p in self if p == []]
+
     def __repr__(self):
-        out = []
-        for repo, pending in self:
-            if isinstance(pending, Exception): out.append(f"{repo}: ERROR {pending}")
-            elif pending: out.extend([f"{repo} ({len(pending)} unreleased):", *(f"  - {m}" for m in pending)])
-        quiet = [repo for repo, p in self if p is None]
-        clean = [repo for repo, p in self if p == []]
-        if quiet: out.append(f"no releases: {' '.join(quiet)}")
-        if clean: out.append(f"up to date: {' '.join(clean)}")
-        return "\n".join(out) or "nothing to check"
-
-def _cwd_project(root: Path, repos_file: str = "repos.txt") -> str|None:
-    "Dir name of the workspace member checkout containing cwd (None at the root or outside every member)."
-    cwd = Path.cwd().resolve()
-    for _, d, _ in _load_repo_entries(_resolve_path(root, repos_file), root):
-        if cwd.is_relative_to(d.resolve()): return d.name
-    return None
-
-
+        blocks = [_release_block(repo, pending) for repo,pending in self.details]
+        if names := self.no_releases: blocks.append(f"no releases: {' '.join(names)}")
+        if names := self.up_to_date: blocks.append(f"up to date: {' '.join(names)}")
+        return "\n".join(blocks) or "nothing to check"

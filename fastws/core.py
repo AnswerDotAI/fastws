@@ -18,27 +18,34 @@ from fastcore.basics import AttrDict, groupby
 from fastcore.parallel import parallel_async, parallel_async_gen
 from fastcore.script import call_parse
 from fastcore.xdg import xdg_cache_home
-from fastcore.xtras import dumps_toml, repo_details, write_if_changed
+from fastcore.xtras import dumps_toml, read_config_file, repo_details, write_if_changed
 from fastgit import Git
 from ghapi.core import EMPTY_TREE_SHA, dep_key
 from packaging.utils import canonicalize_name
 import tomllib, yaml
 
+def _is_repo_line(line):
+    return bool(line.strip()) and not line.lstrip().startswith('#')
+
 def parse_repo_lines(text: str) -> list[str]:
     "Non-empty, non-comment lines from a repos list."
-    return [line.strip() for line in text.splitlines() if line.strip() and not line.startswith("#")]
+    return [line.strip() for line in text.splitlines() if _is_repo_line(line)]
 
 def _repo_lines(repos_file) -> list[str]:
     p = Path(repos_file)
     if not p.exists(): raise SystemExit(f"File not found: {repos_file}")
     return parse_repo_lines(p.read_text())
 
+# chkstyle: ignore
 def _parse_repo_line(line: str) -> tuple[str, str|None, set[str]]:
-    "Split owner/repo[extra,...] and an optional checkout location."
-    m = re.fullmatch(r'([^\s\[\]]+)(?:\[([^\[\]]+)\])?(?:\s+(.+))?', line.strip())
-    if not m: raise SystemExit(f'Invalid repo entry: {line}')
-    repo, extras, loc = m.groups()
-    return repo, loc, {canonicalize_name(e.strip()) for e in extras.split(',')} if extras else set()
+    "Split owner/repo[extra,...] from an optional checkout path that may contain spaces."
+    fields = line.strip().split(maxsplit=1)
+    repo, bracket, tail = (fields[0] if fields else '').partition('[')
+    extras = tail.removesuffix(']')
+    bad_extras = bracket and (not tail.endswith(']') or not extras or '[' in extras or ']' in extras)
+    if not repo or ']' in repo or bad_extras: raise SystemExit(f'Invalid repo entry: {line}')
+    location = fields[1] if len(fields)>1 else None
+    return repo, location, {canonicalize_name(e) for e in extras.split(',')} if extras else set()
 
 def _load_repos(repos_file: str = "repos.txt") -> list[str]:
     return [_parse_repo_line(l)[0] for l in _repo_lines(repos_file)] if Path(repos_file).exists() else []
@@ -127,29 +134,24 @@ def _project_dirs(root: Path, manifest="", members=("*",), exclude=()) -> list[P
     return [d for d in dirs if d.is_dir() and (not manifest or (d/manifest).is_file())
         and not any(_matches_ws(os.path.relpath(d, root), e) for e in exclude)]
 
-def _add_repo(repos_path: Path, line: str) -> bool:
+def _add_repo(repos_path: Path, repo: str, location=None, extras=()) -> bool:
     "Append one personal entry unless either repo list already contains it."
     local = _local_repos_path(repos_path)
-    key = _repo_key(_parse_repo_line(line)[0])
+    key = _repo_key(repo)
     if any(_repo_key(r) == key for p in (repos_path, local) for r in _load_repos(p)): return False
     content = local.read_text() if local.exists() else ""
     if content and not content.endswith("\n"): content += "\n"
-    local.write_text(content + line + "\n")
+    if extras: repo += f"[{','.join(sorted(extras))}]"
+    if location: repo += f" {location}"
+    local.write_text(content + repo + "\n")
     return True
 
-def remove_repo_line(text: str, repo: str) -> tuple[str, bool]:
-    "Remove lines matching `repo` (case-insensitively) from repos-file `text`, preserving comments; return `(updated_text, removed)`."
-    key = _repo_key(repo)
-    lines = text.splitlines()
-    kept = [l for l in lines if l.startswith("#") or not l.strip() or _repo_key(_parse_repo_line(l.strip())[0]) != key]
-    if len(kept) == len(lines): return text, False
-    return "\n".join(kept) + ("\n" if kept else ""), True
-
-def _remove_from_repos_file(repos_path: Path, repo: str) -> bool:
-    if not repos_path.exists(): return False
-    updated, removed = remove_repo_line(repos_path.read_text(), repo)
-    if removed: repos_path.write_text(updated)
-    return removed
+def _remove_from_repos_file(path: Path, keys: set[str]):
+    "Drop all matching entries in one pass, retaining the other lines verbatim."
+    if not path.exists(): return
+    with path.open(newline='') as f: lines = f.readlines()
+    kept = [l for l in lines if not _is_repo_line(l) or _repo_key(_parse_repo_line(l)[0]) not in keys]
+    if len(kept) != len(lines): path.write_text(''.join(kept), newline='')
 
 def _project_name(d: Path) -> str|None:
     "Python project at the checkout root, skipping templates."
@@ -194,12 +196,8 @@ def _site_packages(venv: Path) -> Path|None:
 
 def _uses_system_site_packages(venv: Path) -> bool:
     "True when `venv/pyvenv.cfg` enables `include-system-site-packages`."
-    cfg = venv/"pyvenv.cfg"
-    if not cfg.exists(): return False
-    for line in cfg.read_text().splitlines():
-        k, sep, v = line.partition("=")
-        if sep and k.strip().lower() == "include-system-site-packages": return v.strip().lower() == "true"
-    return False
+    cfg = read_config_file(venv/'pyvenv.cfg', sectionless=True, interpolation=None)
+    return cfg.get('include-system-site-packages', '').lower()=='true'
 
 def _uv_sets_editable_mode(root: Path) -> bool:
     "True when uv's config already defines `editable_mode` under `config-settings` (passing `-C` again duplicates it into a list)."
@@ -495,9 +493,8 @@ async def _repo_status(d: Path, root: Path, branches: bool, diff, skip: tuple[st
     unpushed = (await g.log("--branches", "--not", "--remotes", format="%h %s", mute_errors=True)
         if branches else await g.log("@{upstream}..HEAD", "-1", format="%h %s", mute_errors=True)) or ""
     if diff is None:
-        changes = (await (g.status("-s", "-u", mute_errors=True) if ex else g.status("-s", mute_errors=True))) or ""
-        if ex and changes:
-            changes = "\n".join(l for l in changes.splitlines() if not (l.startswith("?? ") and any(l[3:].strip('"').startswith(s) for s in ex)))
+        paths = [f':(exclude,literal){s}' for s in ex]
+        changes = await g.status("-s", u=bool(ex), __=paths, mute_errors=True) or ""
         return (label, changes, unpushed) if (changes or unpushed) else None
     rev = None if await g.rev_parse("--verify", "HEAD", mute_errors=True) else EMPTY_TREE_SHA
     report = await asyncio.to_thread(diff, d, rev=rev)
@@ -518,38 +515,37 @@ def _group(label, files, unpushed=""):
 
 def _review_order(row): return -row.edits.touched, -len(row.get('files', ())), row.label.casefold()
 
-def _print_table(rows, title, branches=False):
+def _review_row(row, title, branches=False):
+    e = row.edits
+    cells = {title:row.label, 'Prod+':e.prod.added, 'Prod~':e.prod.changed, 'Prod-':e.prod.removed, 'Test':e.test.touched}
+    other = dict(Strings=e.strings.touched, Docs=e.docs.touched, Comments=e.comments.touched)
+    if title=='Repo': cells['Other'] = sum(other.values())
+    else: cells.update(other)
+    if title!='File': cells.update({'Files':len(row.files), '??':row.untracked})
+    if title=='Repo':
+        status = f'{len(row.unpushed.splitlines())} unpushed' if branches else 'unpushed'
+        cells['Status'] = status if row.unpushed else ''
+    return cells
+
+def _dir_rows(files):
+    groups = groupby(files, lambda f: f.directory)
+    dirs = (_group(name, group) for name,group in groups.items())
+    return [_review_row(d, 'Dir') for d in sorted(dirs, key=_review_order)]
+
+def _print_table(rows):
     if not rows: return
-    summary = title=='Repo'
-    header = [title, 'Prod+', 'Prod~', 'Prod-', 'Test']
-    header += ['Other'] if summary else ['Strings', 'Docs', 'Comments']
-    if title!='File': header += ['Files', '??']
-    if summary: header.append('Status')
-    table = [header]
-    for row in rows:
-        e = row.edits
-        other = [e.strings.touched, e.docs.touched, e.comments.touched]
-        counts = [*e.prod, e.test.touched]
-        counts += [sum(other)] if summary else other
-        if title!='File': counts += [len(row.files), row.untracked]
-        cells = [row.label, *(f'{n:,}' for n in counts)]
-        if summary:
-            status = f'{len(row.unpushed.splitlines())} unpushed' if branches else 'unpushed'
-            cells.append(status if row.unpushed else '')
-        table.append(cells)
+    def fmt(v): return f'{v:,}' if isinstance(v, int) else v
+    table = [list(rows[0])] + [list(map(fmt, row.values())) for row in rows]
     widths = [max(map(len,col)) for col in zip(*table)]
     for line in table: print('  '.join(s.ljust(w) if i==0 else s.rjust(w) for i,(s,w) in enumerate(zip(line,widths))).rstrip())
 
 def _print_reviews(res, branches, summary, dirs, stat):
-    res.sort(key=_review_order)
-    if summary: _print_table(res, 'Repo', branches)
+    if summary: _print_table([_review_row(r, 'Repo', branches) for r in res])
     if not (dirs or stat): return
     for r in res:
         print(f"\n=== {r.label} ===")
-        if dirs:
-            groups = groupby(r.files, lambda f: f.directory)
-            _print_table(sorted((_group(name, files) for name,files in groups.items()), key=_review_order), 'Dir')
-        if stat: _print_table(sorted(r.files, key=_review_order), 'File')
+        if dirs: _print_table(_dir_rows(r.files))
+        if stat: _print_table([_review_row(f, 'File') for f in sorted(r.files, key=_review_order)])
         if r.unpushed: print(r.unpushed if branches else "unpushed commits")
 
 async def _branch_line(d: Path, root: Path, expected: str) -> str:
@@ -579,6 +575,19 @@ async def ws_pull(
     _, entries = _ws_entries(workspace, repos_file)
     _warn_merged(await _pull_changed([d for _, d, _ in entries], workers))
 
+async def _status_repos(workspace, repos_file, branches, detailed):
+    diff = None
+    if detailed:
+        try: from nlines import diff
+        except ImportError: raise SystemExit("Detailed ws-status requires nlines. Install it with: pip install nlines") from None
+    root, entries = _ws_entries(workspace, repos_file)
+    rr = root.resolve()
+    member_dirs = [d for _, d, _ in entries if d.resolve() != rr]
+    skip = tuple(d.resolve().relative_to(rr).as_posix() + "/" for d in member_dirs if d.resolve().is_relative_to(rr))
+    repo_dirs = ([root] if (root/".git").exists() else []) + member_dirs
+    res = [r for r in await parallel_async(_repo_status, repo_dirs, root, branches, diff, skip, n_workers=64) if r]
+    return sorted(res, key=_review_order) if detailed else res
+
 @call_parse
 async def ws_status(
     repos_file: str = "repos.txt",  # File containing repo list
@@ -589,22 +598,13 @@ async def ws_status(
     workspace: str = "",  # Workspace root; defaults to active venv parent when available
 ):
     "Show workspace changes and unpushed commits. Detailed views use nlines."
-    diff = None
-    if stat or summary or dirs:
-        try: from nlines import diff
-        except ImportError: raise SystemExit("Detailed ws-status requires nlines. Install it with: pip install nlines") from None
-    root, entries = _ws_entries(workspace, repos_file)
-    rr = root.resolve()
-    member_dirs = [d for _, d, _ in entries if d.resolve() != rr]
-    skip = tuple(d.resolve().relative_to(rr).as_posix() + "/" for d in member_dirs if d.resolve().is_relative_to(rr))
-    repo_dirs = ([root] if (root/".git").exists() else []) + member_dirs
-    res = [r for r in await parallel_async(_repo_status, repo_dirs, root, branches, diff, skip, n_workers=64) if r]
-    if diff is None:
-        for label, changes, unpushed in res:
-            print(f"\n=== {label} ===")
-            if changes: print(changes)
-            if unpushed: print(unpushed if branches else "unpushed commits")
-    else: _print_reviews(res, branches, summary, dirs, stat)
+    detailed = stat or summary or dirs
+    res = await _status_repos(workspace, repos_file, branches, detailed)
+    if detailed: return _print_reviews(res, branches, summary, dirs, stat)
+    for label, changes, unpushed in res:
+        print(f"\n=== {label} ===")
+        if changes: print(changes)
+        if unpushed: print(unpushed if branches else "unpushed commits")
 
 @call_parse
 async def ws_branches(
@@ -813,34 +813,18 @@ def _crate_dirs(root: Path) -> list[Path]:
     "Root dirs containing a Cargo.toml: the crate view of the workspace, independent of uv membership"
     return [d for d in _project_dirs(root, "Cargo.toml") if not d.name.startswith((".", "_"))]
 
-def _crate_manifests(d: Path):
-    "(parsed `Cargo.toml`, dir) for the crate or workspace at `d` and each of its cargo workspace members"
-    try: data = (d/"Cargo.toml").read_toml()
-    except tomllib.TOMLDecodeError: return
-    yield data, d
-    for m in _project_dirs(d, "Cargo.toml", data.get("workspace", {}).get("members", [])):
-        try: sub = (m/"Cargo.toml").read_toml()
+def _read_manifests(dirs):
+    manifests = {}
+    for d in dirs:
+        try: manifests[d] = (d/"Cargo.toml").read_toml()
         except tomllib.TOMLDecodeError: continue
-        yield sub, m
-
-def _crate_pkgs(d: Path):
-    "(`[package]` table, dir) for the crate at `d` and its cargo workspace members"
-    for data, m in _crate_manifests(d):
-        if "name" in (pkg := data.get("package", {})): yield pkg, m
-
-def _local_crates(root: Path) -> list[tuple[dict, Path]]:
-    "(`[package]` table, dir) for every crate under `root`, nested cargo workspace members included"
-    return [p for crate in _crate_dirs(root) for p in _crate_pkgs(crate)]
+    return manifests
 
 def _registry_requirements_from(manifests) -> set[str]:
     "Packages that any parsed Cargo manifest requires from crates.io: a version with no `path`, `git`, `registry` or `workspace` key."
     return {spec.get("package", name) if isinstance(spec, dict) else name
         for data in manifests for deps in _cargo_dep_tables(data, every=True)
         for name, spec in deps.items() if isinstance(spec, str) or isinstance(spec, dict) and not {"path", "git", "registry", "workspace"} & spec.keys()}
-
-def _registry_requirements(root: Path) -> set[str]:
-    "Packages that some manifest under `root` requires from crates.io: a version with no `path`, `git`, `registry` or `workspace` key"
-    return _registry_requirements_from(data for crate in _crate_dirs(root) for data, _ in _crate_manifests(crate))
 
 def _git_dep_tables_from(manifests, crates: dict[str, Path]) -> dict[str, dict[str, Path]]:
     "Git URL -> {package: local dir} for parsed Cargo manifests' git deps that name a local crate."
@@ -852,14 +836,6 @@ def _git_dep_tables_from(manifests, crates: dict[str, Path]) -> dict[str, dict[s
                 pkg = spec.get("package", name)
                 if path := crates.get(pkg): res.setdefault(url, {})[pkg] = path
     return res
-
-def _git_dep_tables(root: Path, crates: dict[str, Path]) -> dict[str, dict[str, Path]]:
-    "Git URL -> {package: local dir} for members' git deps that name a local crate"
-    manifests = []
-    for d in _crate_dirs(root):
-        try: manifests.append((d/"Cargo.toml").read_toml())
-        except tomllib.TOMLDecodeError: continue
-    return _git_dep_tables_from(manifests, crates)
 
 def cargo_desired_patches(all_manifests, crates: dict[str, Path], root_manifests=None) -> dict:
     "Desired `[patch.*]` tables from parsed manifests and `{crate_name: local_dir}`."
@@ -915,11 +891,13 @@ def sync_cargo_patches_toml(text: str, desired: dict, root: Path, config_dir: Pa
 def _sync_cargo_patches(root: Path, root_dir=False) -> tuple[list[str], list[str]]:
     """Regenerate workspace Cargo patches, default to quiet output, and return (added, removed).
 
-    A local crate gets a `[patch.crates-io]` entry only where some local manifest requires it from crates.io (`_registry_requirements`); Cargo uses no other patch. A member's git dep on a local crate gets an entry under that URL. Builds anywhere under `root` then use the checkouts: the cargo analog of editable installs. Only entries whose path is inside `root` are managed; entries pointing elsewhere (and any other config sections) are kept as-is, and a kept entry wins over a generated one of the same name. An enabled `[unstable] root-dir` follows the actual root; `root_dir` enables it."""
+    Registry dependencies include nested workspace members. Git dependencies come from root manifests only. Keep patches pointing outside `root`, even if a local crate has the same name. An enabled `[unstable] root-dir` follows the actual root; `root_dir` enables it."""
     root = root.resolve()
-    crates = {pkg["name"]: d for pkg, d in _local_crates(root)}
-    desired = {"crates-io": {name: str(d) for name, d in crates.items() if name in _registry_requirements(root)}}
-    for url, entries in _git_dep_tables(root, crates).items(): desired[url] = {name: str(d) for name, d in entries.items()}
+    roots = _read_manifests(_crate_dirs(root))
+    members = (m for d,data in roots.items() for m in _project_dirs(d, "Cargo.toml", data.get("workspace", {}).get("members", [])) if m not in roots)
+    manifests = roots | _read_manifests(members)
+    crates = {pkg["name"]:d for d,data in manifests.items() if "name" in (pkg := data.get("package", {}))}
+    desired = cargo_desired_patches(manifests.values(), crates, roots.values())
     config = root/".cargo"/"config.toml"
     before = config.read_text() if config.exists() else ""
     rendered, added, removed = sync_cargo_patches_toml(before, desired, root, config.parent, root_dir=root_dir)
@@ -1329,7 +1307,7 @@ async def ws_sync(
 
 @call_parse
 async def ws_add(
-    repo: str,  # Repo to add (owner/repo to clone), or an existing local folder (a path outside the workspace stays where it is)
+    repo: str,  # Repo entry (owner/repo[dev,test] with optional checkout path) or existing local folder
     workspace: str = "",  # Workspace root; defaults to cwd ancestors or active venv parent
     repos_file: str = "repos.txt",  # Repo list to update
     workers: int = 64,  # Number of parallel workers
@@ -1337,11 +1315,9 @@ async def ws_add(
     "Add a personal repo to the local list (a local folder resolves via its origin remote), then run ws-sync."
     root = _ws_root(workspace, repos_file)
     repos_path = _resolve_path(root, repos_file)
-    repo, local, location = _resolve_add_target(root, repo)
-    added = _add_repo(repos_path, f"{repo} {location}" if location else repo)
-    if added: print(f"Added repo: {repo}")
+    repo, location, extras = _resolve_add_target(root, repo)
+    if _add_repo(repos_path, repo, location, extras): print(f"Added repo: {repo}")
     else: print(f"Repo already present: {repo}")
-    if not local: print(await _clone_one(repo, root/_repo_dir(repo)))
     await ws_sync(str(root), repos_file, workers=workers)
 
 def _is_repo_spec(repo: str) -> bool:
@@ -1362,18 +1338,19 @@ def _home_relative(loc: str) -> str:
     try: return "~/" + str(p.relative_to(Path.home()))
     except ValueError: return str(loc)
 
-def _resolve_add_target(root: Path, repo: str) -> tuple[str, bool, str|None]:
-    "Canonical owner/repo for `repo`, whether it's already local, and its checkout location when outside the workspace root"
+def _resolve_add_target(root: Path, repo: str) -> tuple[str, str|None, set[str]]:
+    "Return the repo, optional checkout location and extras for a personal entry."
     if repo.startswith(("~", "/", ".")) and (d := Path(repo).expanduser()).is_dir():
-        if d.resolve().parent == root.resolve(): repo = d.name  # a path naming an in-tree folder: fall through to the folder rules
-        else: return _origin_repo(d), True, _home_relative(repo)
-    if _is_repo_spec(repo): return _normalize_repo(repo), False, None
+        if d.resolve().parent == root.resolve(): repo = d.name
+        else: return _origin_repo(d), _home_relative(repo), set()
     d = root/repo
-    if not d.is_dir(): return _normalize_repo(repo), False, None  # invalid spec and no such folder: raise the standard error
+    if _is_repo_spec(repo) or not d.is_dir():
+        spec, location, extras = _parse_repo_line(repo)
+        return _normalize_repo(spec), location, extras
     parsed = _origin_repo(d)
     if not any((d/f).exists() for f in ("pyproject.toml", "Cargo.toml", "package.json")):
         raise SystemExit(f"{d.name} has no pyproject.toml, Cargo.toml or package.json: scaffold the project first, then re-run ws-add")
-    return parsed, True, None
+    return parsed, None, set()
 
 def _resolve_repo_dir(root: Path, repo: str) -> Path:
     root = root.resolve()
@@ -1414,14 +1391,14 @@ def ws_remove(
         if d in targets: continue
         if d.exists() and (issues := _repo_safety_issues(d)):
             raise SystemExit("Refusing to remove:\n" + "\n".join(f"  - {i}" for i in issues))
-        targets[d] = repo, _project_name(d)
+        targets[d] = repo
     venv = _active_venv(root, required=False)
-    pkg_names = []
-    for d,(repo,name) in targets.items():
-        for path in (repos_path, local_path): _remove_from_repos_file(path, repo)
-        if venv and name and _editable_owned_by(venv, name, d): pkg_names.append(name)
+    pkg_names = [name for d in targets if venv and (name := _project_name(d)) and _editable_owned_by(venv, name, d)]
+    keys = {_repo_key(r) for r in targets.values()}
+    for path in (repos_path, local_path): _remove_from_repos_file(path, keys)
+    for d in targets:
         if d.exists():
             try: ans = input(f"Remove directory {d}? [y/N] ")
             except EOFError: ans = ""
             if ans.strip().lower() in ("y", "yes"): shutil.rmtree(d)
-    if pkg_names and venv: _uninstall_packages(venv, pkg_names)
+    if pkg_names: _uninstall_packages(venv, pkg_names)

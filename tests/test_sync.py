@@ -35,21 +35,18 @@ async def test_sync_reports_workspace_pull_failure(tmp_path, capsys):
 
 def test_repos_file_roundtrip():
     root = core.Path('/ws')
-    base = '# header\nAnswerDotAI/fastws[dev]\njph00/private[docs] ~/private\nfastai/fastai sub/dir\n'
+    base = '  # header\nAnswerDotAI/fastws[dev]\njph00/private[docs]\t~/my projects/private\nfastai/fastai sub/dir\n'
     base_lines = core.parse_repo_lines(base)
     assert core.parse_repo_entries([('repos.txt', base_lines)], root) == [
         ('AnswerDotAI/fastws', root/'fastws', {'dev'}),
-        ('jph00/private', core.Path('~/private').expanduser(), {'docs'}),
+        ('jph00/private', core.Path('~/my projects/private').expanduser(), {'docs'}),
         ('fastai/fastai', root/'sub'/'dir', set())]
-
-    assert core.remove_repo_line('fastai/new[dev]\n', 'FASTAI/new') == ('', True)
-    assert core.remove_repo_line(base, 'AnswerDotAI/gone') == (base, False)
 
 
 def test_repo_lists_deduplicate_and_reject_conflicting_locations():
     root = core.Path('/ws')
     base = core.parse_repo_lines('org/core[dev]\norg/extra[docs] ../external\n')
-    local = core.parse_repo_lines('ORG/core[TEST, dev]\norg/extra[dev]\n')
+    local = core.parse_repo_lines('ORG/core[TEST,dev]\norg/extra[dev]\n')
     assert core.parse_repo_entries([('repos.txt', base), ('repos-local.txt', local)], root) == [
         ('org/core', root/'core', {'dev', 'test'}), ('org/extra', root/'../external', {'docs', 'dev'})]
     with pytest.raises(SystemExit, match='location'):
@@ -59,13 +56,14 @@ def test_repo_lists_deduplicate_and_reject_conflicting_locations():
     assert core.parse_repo_entries([('repos-local.txt', ['different/core'])], root) == [('different/core', root/'core', set())]
 
 
-@pytest.mark.parametrize('entry', ['org/repo[dev', 'org/repo[dev]]', 'org/repo[]'])
+@pytest.mark.parametrize('entry', ['org/repo[dev', 'org/repo[dev]]', 'org/repo[]', 'org/repo[dev, test]'])
 def test_invalid_repo_extras(entry):
     with pytest.raises(SystemExit, match='Invalid repo entry'): core._parse_repo_line(entry)
+    with pytest.raises(SystemExit, match='Invalid repo entry'): core._resolve_add_target(core.Path('/ws'), entry)
 
 
 def test_workspace_discovery_and_config(tmp_path):
-    ws, ext, group = tmp_path/'ws', tmp_path/'ext', tmp_path/'group'
+    ws, ext, group = tmp_path/'ws', tmp_path/'external checkout', tmp_path/'group'
     (ws/'app'/'src').mkdir(parents=True)
     (ws/'repos.txt').write_text(f'org/app[dev]\norg/skipme\norg/group {group}\norg/tmpl\n')
     (ws/'repos-local.txt').write_text('ORG/app[test]\n')
@@ -77,8 +75,8 @@ def test_workspace_discovery_and_config(tmp_path):
 
     assert core._ws_root(start=ws/'app'/'src') == ws.resolve()
     assert core._fastws_cfg(ws) == {'exclude': ['skipme'], 'release_exclude': ['app']}
-    assert core._add_repo(ws/'repos.txt', f'org/ext[docs] {ext}')
-    assert not core._add_repo(ws/'repos.txt', 'ORG/ext')
+    assert core._add_repo(ws/'repos.txt', *core._resolve_add_target(ws, f'org/ext[docs] {ext}'))
+    assert not core._add_repo(ws/'repos.txt', *core._resolve_add_target(ws, 'ORG/ext[test]'))
     assert core._workspace_projects(*core._ws_entries(ws)) == [
         ('my-app', (ws/'app').resolve(), {'dev', 'test'}),
         ('ext-pkg', ext.resolve(), {'docs'}),
@@ -122,7 +120,7 @@ def test_rustc_wrapper_preserves_custom_and_migrates_legacy(tmp_path):
 
 def test_ws_remove(tmp_path):
     shared, local = tmp_path/'repos.txt', tmp_path/'repos-local.txt'
-    shared.write_text('org/repo1\norg/team\norg/both\n')
+    shared.write_text('  # keep repo notes\norg/team\n\norg/both\norg/repo1  ')
     local.write_text('org/repo2\norg/mine\nORG/both[dev]\norg/external ../external\n')
     repo, repo2 = tmp_path/'repo1', tmp_path/'repo2'
     for d in repo, repo2:
@@ -139,25 +137,41 @@ def test_ws_remove(tmp_path):
     assert repo.exists() and repo2.exists()
 
     core.ws_remove('team', 'org/mine', 'both', 'org/both', workspace=tmp_path)
-    assert shared.read_text() == 'org/repo1\n'
+    assert shared.read_text() == '  # keep repo notes\n\norg/repo1  '
     assert local.read_text() == 'org/repo2\norg/external ../external\n'
 
 
-def test_sync_cargo_patches_generates_and_preserves():
-    root = core.Path('/ws')
-    crate1_d, helper_d, family_d = root/'crate1', root/'helper', root/'family'
-    crate1 = core.tomllib.loads('[package]\nname = "crate1"\nversion = "0.1.0"\n[dependencies]\nfamily = { git = "https://example.com/family" }\n[dev-dependencies]\nfamily-sub = { version = "0.1" }\n')
-    helper = core.tomllib.loads('[package]\nname = "helper"\nversion = "0.1.0"\n')
-    family = core.tomllib.loads('[package]\nname = "family"\nversion = "0.1.0"\npublish = false\n[workspace]\nmembers = ["sub"]\n[workspace.dependencies]\nhelper = "0.1"\ncrate1 = { path = "../crate1", version = "0.1" }\n')
-    family_sub = core.tomllib.loads('[package]\nname = "family-sub"\nversion = "0.1.0"\n')
-    crates = {'crate1': crate1_d, 'helper': helper_d, 'family': family_d, 'family-sub': family_d/'sub'}
-    desired = core.cargo_desired_patches([crate1, helper, family, family_sub], crates, root_manifests=[crate1, helper, family])
+def test_sync_cargo_patches_generates_and_preserves(tmp_path):
+    root = tmp_path.resolve()
+    helper_d, family_d = root/'helper', root/'family'
+    def crate(d, name, deps=''):
+        d.mkdir()
+        (d/'Cargo.toml').write_text(f'[package]\nname = "{name}"\nversion = "0.1.0"\n' + deps)
+    crate(root/'crate1', 'crate1', '[dependencies]\nfamily = { git = "https://example.com/family" }\n[dev-dependencies]\nfamily-sub = "0.1"')
+    crate(helper_d, 'helper')
+    crate(family_d, 'family', '''publish = false
+[workspace]
+members = ["sub"]
+[workspace.dependencies]
+helper = "0.1"
+crate1 = { path = "../crate1", version = "0.1" }''')
+    crate(family_d/'sub', 'family-sub', '[dependencies]\nfamily = "0.1"\ncrate1 = { git = "https://example.com/nested" }')
+    config = root/'.cargo'/'config.toml'
+    config.parent.mkdir()
+    config.write_text(f'''[term]
+quiet = true
 
-    before = f'[term]\nquiet = true\n\n[patch.crates-io]\nforeign = {{ path = "/elsewhere/foreign" }}\ngone = {{ path = "{root}/gone" }}\n\n[unstable]\nchecksum-freshness = true\n'
-    rendered, added, removed = core.sync_cargo_patches_toml(before, desired, root, root/'.cargo', root_dir=True)
-    data = core.tomllib.loads(rendered)
+[patch.crates-io]
+foreign = {{ path = "/elsewhere/foreign" }}
+gone = {{ path = "{root.as_posix()}/gone" }}
+
+[unstable]
+checksum-freshness = true''')
+    added, removed = core._sync_cargo_patches(root, root_dir=True)
+    data = config.read_toml()
+    assert "https://example.com/nested" not in data['patch']
     cio = data['patch']['crates-io']
-    assert set(cio) == {'foreign', 'family-sub', 'helper'}  # only crates that a local manifest requires from crates.io; `crate1` is required by path
+    assert set(cio) == {'foreign', 'family', 'family-sub', 'helper'}  # only the nested member requires family from crates.io
     assert cio['foreign']['path'] == '/elsewhere/foreign'  # entries pointing outside the root are kept as-is
     assert cio['family-sub']['path'] == str(family_d/'sub')  # required as a dev-dependency
     assert cio['helper']['path'] == str(helper_d)  # required in `[workspace.dependencies]`
@@ -165,7 +179,7 @@ def test_sync_cargo_patches_generates_and_preserves():
     assert data['term']['quiet'] is True  # other sections untouched
     assert set(added) == {'family', 'family-sub', 'helper'} and removed == ['gone']
     assert data['unstable'] == {'root-dir': str(root), 'checksum-freshness': True}
-    assert core.sync_cargo_patches_toml(rendered, desired, root, root/'.cargo') == (rendered, [], [])
+    assert core._sync_cargo_patches(root) == ([], [])
 
 
 def test_sync_ws_pnpm_workspace_and_package_json():
