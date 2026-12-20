@@ -155,7 +155,19 @@ ws-status --dirs
 ws-status --stat
 ```
 
-`--summary` prints one line per dirty repo, sorted largest-first by total changed lines, including untracked files. `--dirs` groups each repo's tracked and untracked counts by top-level folder (`.` for root files). `--stat` lists per-file line counts under each repo header, with `-` for binary or `-diff` files.
+Plain `ws-status` and `--branches` do not require `nlines`. Install `nlines` (`pip install nlines`) for the three detailed views:
+
+- `--summary` shows one row per repo with net changes, untracked files or unpushed commits.
+- `--dirs` groups changes by top-level directory within each repo (`.` for root files).
+- `--stat` lists individual files, including renames and untracked files (`??`).
+
+Rows with the most source edits come first. `Prod+`, `Prod~` and `Prod-` count production lines added, changed and removed. `Test` counts test lines touched. A rewritten line counts once.
+
+In `--summary`, `Other` combines edits to multiline string continuations, docstrings, doc comments and ordinary comments. `--dirs` and `--stat` show the breakdown as `Strings`, `Docs` and `Comments`. `Files` counts all changed files, including the untracked files counted in `??`.
+
+The detailed views compare the working tree with `HEAD` and include untracked files. If you stage an edit and then undo it in the working tree, plain `ws-status` shows the staged and unstaged changes. The detailed views omit the file because its contents match `HEAD`.
+
+`nlines` counts source edits, including changes to notebook code cells. Files with only binary changes, generated exports or notebook output changes still appear with zero edits.
 
 ### `ws-branches`
 

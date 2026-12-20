@@ -7,13 +7,14 @@ Each command is exposed both as a `ws-*` or `cargo-*` CLI entry point and as a P
 
 __all__ = ["ws_setup", "ws_clone", "ws_pull", "ws_status", "ws_branches", "ws_build", "ws_sync", "ws_add", "ws_remove", "cargo_develop", "cargo_stage", "cargo_setup"]
 
-import fnmatch, importlib.metadata, importlib.util, json, os, re, shlex, shutil, subprocess, sys, tarfile, time, urllib.parse, urllib.request
+import asyncio, fnmatch, importlib.metadata, importlib.util, json, os, re, shlex, shutil, subprocess, sys, tarfile, time, urllib.parse, urllib.request
 from pathlib import Path
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from tempfile import TemporaryDirectory
 
+from fastcore.basics import AttrDict, groupby
 from fastcore.parallel import parallel_async, parallel_async_gen
 from fastcore.script import call_parse
 from fastcore.xdg import xdg_cache_home
@@ -486,119 +487,70 @@ def _repo_label(d: Path, root: Path) -> str:
     try: return str(dr.relative_to(rr))
     except ValueError: return str(d)
 
-def _count_lines(p: Path) -> int|None:
-    if p.is_symlink() or not p.is_file(): return None
-    try:
-        with p.open("rb") as f:
-            head = f.read(8192)
-            if b"\x00" in head: return None
-            data = head + f.read()
-    except OSError: return None
-    return len(data.splitlines())
-
-def _parse_numstat(raw: str) -> list[tuple[str, int|None, int|None]]:
-    res, parts, i = [], raw.split("\0"), 0
-    while i < len(parts):
-        if not parts[i]:
-            i += 1
-            continue
-        add_s, del_s, path = parts[i].split("\t", 2)
-        if not path and i + 2 < len(parts):
-            path = f"{parts[i+1]} -> {parts[i+2]}"
-            i += 3
-        else: i += 1
-        res.append((path, None if add_s == "-" else int(add_s), None if del_s == "-" else int(del_s)))
-    return res
-
-def _tracked_str(r: dict) -> str:
-    if not (n := len(r["tracked"])): return ""
-    s = f"{n} {'file' if n == 1 else 'files'}"
-    return f"{s}, +{r['t_add']:,}/-{r['t_del']:,}" if any(a is not None for _, a, _ in r["tracked"]) else s
-
-def _untracked_str(r: dict) -> str:
-    if not (n := len(r["untracked"])): return ""
-    u = f"{n} untracked"
-    return f"{u} (+{r['u_lines']:,})" if any(c is not None for _, c in r["untracked"]) else u
-
-async def _repo_status(d: Path, root: Path, branches: bool, detailed: bool, skip: tuple[str, ...] = ()):
+async def _repo_status(d: Path, root: Path, branches: bool, diff, skip: tuple[str, ...] = ()):
     if not (d/".git").exists(): return None
     g = Git(d, sync=False)
     label = _repo_label(d, root)
     ex = skip if d.resolve() == root.resolve() else ()
     unpushed = (await g.log("--branches", "--not", "--remotes", format="%h %s", mute_errors=True)
         if branches else await g.log("@{upstream}..HEAD", "-1", format="%h %s", mute_errors=True)) or ""
-    if not detailed:
+    if diff is None:
         changes = (await (g.status("-s", "-u", mute_errors=True) if ex else g.status("-s", mute_errors=True))) or ""
         if ex and changes:
             changes = "\n".join(l for l in changes.splitlines() if not (l.startswith("?? ") and any(l[3:].strip('"').startswith(s) for s in ex)))
         return (label, changes, unpushed) if (changes or unpushed) else None
-    diff_res = await g.diff("HEAD", "--numstat", "--no-ext-diff", "-z", mute_errors=True)
-    if diff_res is None: diff_res = await g.diff(EMPTY_TREE_SHA, "--numstat", "--no-ext-diff", "-z", mute_errors=True)
-    tracked = _parse_numstat(diff_res.stdout) if diff_res else []
-    un_res = await g.ls_files("--others", "--exclude-standard", "-z", mute_errors=True)
-    untracked = [(p, _count_lines(d/p)) for p in (un_res.stdout.split("\0") if un_res else [])
-                 if p and not (ex and any(p.startswith(s) for s in ex))]
-    if not (tracked or untracked or unpushed): return None
-    t_add = sum(a for _, a, _ in tracked if a is not None)
-    t_del = sum(dl for _, _, dl in tracked if dl is not None)
-    u_lines = sum(n for _, n in untracked if n is not None)
-    return dict(label=label, tracked=tracked, untracked=untracked, unpushed=unpushed,
-                t_add=t_add, t_del=t_del, u_lines=u_lines, total=t_add + t_del + u_lines)
+    rev = None if await g.rev_parse("--verify", "HEAD", mute_errors=True) else EMPTY_TREE_SHA
+    report = await asyncio.to_thread(diff, d, rev=rev)
+    files = [_status_file(f) for f in report.files if not (f.status=='untracked' and f.path.startswith(ex))]
+    if files or unpushed: return _group(label, files, unpushed)
 
-def _top_dir(p: str) -> str:
-    p = p.split(" -> ")[-1]
-    return f"{p.split('/', 1)[0]}/" if "/" in p else "."
+def _status_file(f):
+    untracked = f.status=='untracked'
+    label = f'{f.old_path} -> {f.path}' if f.old_path else f.path
+    if untracked: label = f'?? {label}'
+    directory = f.path.split('/', 1)[0] + '/' if '/' in f.path else '.'
+    return AttrDict(label=label, directory=directory, untracked=untracked, edits=f.edits)
 
-def _repo_hdr(r: dict) -> str:
-    parts = [s for s in (_tracked_str(r), _untracked_str(r)) if s]
-    return f"\n=== {r['label']}" + (f" ({', '.join(parts)})" if parts else "") + " ==="
+def _group(label, files, unpushed=""):
+    from nlines import EditCounts
+    edits = sum((f.edits for f in files), EditCounts())
+    return AttrDict(label=label, edits=edits, files=files, untracked=sum(f.untracked for f in files), unpushed=unpushed)
 
-def _dir_groups(r: dict) -> list[dict]:
-    groups = {}
-    def slot(k): return groups.setdefault(k, dict(label=k, tracked=[], untracked=[], unpushed="", t_add=0, t_del=0, u_lines=0))
-    for p, a, dl in r["tracked"]:
-        g = slot(_top_dir(p))
-        g["tracked"].append((p, a, dl))
-        if a is not None: g["t_add"] += a
-        if dl is not None: g["t_del"] += dl
-    for p, n in r["untracked"]:
-        g = slot(_top_dir(p))
-        g["untracked"].append((p, n))
-        if n is not None: g["u_lines"] += n
-    for g in groups.values(): g["total"] = g["t_add"] + g["t_del"] + g["u_lines"]
-    return sorted(groups.values(), key=lambda g: (-g["total"], -(len(g["tracked"]) + len(g["untracked"])), g["label"].casefold()))
+def _review_order(row): return -row.edits.touched, -len(row.get('files', ())), row.label.casefold()
 
-def _print_table(rows: list[dict], branches: bool = False, indent: str = ""):
+def _print_table(rows, title, branches=False):
     if not rows: return
-    w_lbl = max(len(r["label"]) for r in rows)
-    t_strs = [_tracked_str(r) for r in rows]
-    u_strs = [_untracked_str(r) for r in rows]
-    p_strs = [(f"{len(r['unpushed'].splitlines())} unpushed" if branches else "unpushed") if r["unpushed"] else "" for r in rows]
-    w_t, w_u = max(map(len, t_strs)), max(map(len, u_strs))
-    for r, t, u, p in zip(rows, t_strs, u_strs, p_strs):
-        cols = [f"{r['label']:<{w_lbl}}"]
-        if w_t: cols.append(f"{t:<{w_t}}")
-        if w_u: cols.append(f"{u:<{w_u}}")
-        if p: cols.append(p)
-        print(indent + "  ".join(cols).rstrip())
+    summary = title=='Repo'
+    header = [title, 'Prod+', 'Prod~', 'Prod-', 'Test']
+    header += ['Other'] if summary else ['Strings', 'Docs', 'Comments']
+    if title!='File': header += ['Files', '??']
+    if summary: header.append('Status')
+    table = [header]
+    for row in rows:
+        e = row.edits
+        other = [e.strings.touched, e.docs.touched, e.comments.touched]
+        counts = [*e.prod, e.test.touched]
+        counts += [sum(other)] if summary else other
+        if title!='File': counts += [len(row.files), row.untracked]
+        cells = [row.label, *(f'{n:,}' for n in counts)]
+        if summary:
+            status = f'{len(row.unpushed.splitlines())} unpushed' if branches else 'unpushed'
+            cells.append(status if row.unpushed else '')
+        table.append(cells)
+    widths = [max(map(len,col)) for col in zip(*table)]
+    for line in table: print('  '.join(s.ljust(w) if i==0 else s.rjust(w) for i,(s,w) in enumerate(zip(line,widths))).rstrip())
 
-def _print_dirs(rows: list[dict], branches: bool):
-    for r in rows:
-        print(_repo_hdr(r))
-        _print_table(_dir_groups(r), indent="  ")
-        if r["unpushed"]: print(r["unpushed"] if branches else "unpushed commits")
-
-def _print_stat(rows: list[dict], branches: bool):
-    for r in rows:
-        print(_repo_hdr(r))
-        tracked = sorted(r["tracked"], key=lambda x: (x[1] is None, -((x[1] or 0) + (x[2] or 0)), x[0]))
-        untracked = sorted(r["untracked"], key=lambda x: (x[1] is None, -(x[1] or 0), x[0]))
-        lines = [(("-" if a is None else f"+{a:,}/-{dl:,}"), p) for p, a, dl in tracked]
-        lines += [(("?? -" if n is None else f"?? +{n:,}"), p) for p, n in untracked]
-        if lines:
-            w = max(len(s) for s, _ in lines)
-            for s, p in lines: print(f"  {s:>{w}}  {p}")
-        if r["unpushed"]: print(r["unpushed"] if branches else "unpushed commits")
+def _print_reviews(res, branches, summary, dirs, stat):
+    res.sort(key=_review_order)
+    if summary: _print_table(res, 'Repo', branches)
+    if not (dirs or stat): return
+    for r in res:
+        print(f"\n=== {r.label} ===")
+        if dirs:
+            groups = groupby(r.files, lambda f: f.directory)
+            _print_table(sorted((_group(name, files) for name,files in groups.items()), key=_review_order), 'Dir')
+        if stat: _print_table(sorted(r.files, key=_review_order), 'File')
+        if r.unpushed: print(r.unpushed if branches else "unpushed commits")
 
 async def _branch_line(d: Path, root: Path, expected: str) -> str:
     label = _repo_label(d, root)
@@ -631,29 +583,28 @@ async def ws_pull(
 async def ws_status(
     repos_file: str = "repos.txt",  # File containing repo list
     branches: bool = False,  # Show unpushed commit details
-    stat: bool = False,  # Show per-file line counts, including untracked files
-    summary: bool = False,  # Show one-line-per-repo summary sorted by changed lines
-    dirs: bool = False,  # Show line counts grouped by top-level folder
+    stat: bool = False,  # Show review counts per changed file
+    summary: bool = False,  # Show one row per repo, largest review first
+    dirs: bool = False,  # Group review counts by top-level directory
     workspace: str = "",  # Workspace root; defaults to active venv parent when available
 ):
-    "Show uncommitted changes and optionally unpushed commit details across repos."
+    "Show workspace changes and unpushed commits. Detailed views use nlines."
+    diff = None
+    if stat or summary or dirs:
+        try: from nlines import diff
+        except ImportError: raise SystemExit("Detailed ws-status requires nlines. Install it with: pip install nlines") from None
     root, entries = _ws_entries(workspace, repos_file)
     rr = root.resolve()
     member_dirs = [d for _, d, _ in entries if d.resolve() != rr]
     skip = tuple(d.resolve().relative_to(rr).as_posix() + "/" for d in member_dirs if d.resolve().is_relative_to(rr))
     repo_dirs = ([root] if (root/".git").exists() else []) + member_dirs
-    detailed = stat or summary or dirs
-    res = [r for r in await parallel_async(_repo_status, repo_dirs, root, branches, detailed, skip, n_workers=64) if r]
-    if not detailed:
+    res = [r for r in await parallel_async(_repo_status, repo_dirs, root, branches, diff, skip, n_workers=64) if r]
+    if diff is None:
         for label, changes, unpushed in res:
             print(f"\n=== {label} ===")
             if changes: print(changes)
             if unpushed: print(unpushed if branches else "unpushed commits")
-        return
-    res.sort(key=lambda r: (-r["total"], -(len(r["tracked"]) + len(r["untracked"])), r["label"].casefold()))
-    if summary: _print_table(res, branches)
-    if dirs: _print_dirs(res, branches)
-    if stat: _print_stat(res, branches)
+    else: _print_reviews(res, branches, summary, dirs, stat)
 
 @call_parse
 async def ws_branches(
