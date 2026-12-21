@@ -17,6 +17,10 @@ import json, os, re, shutil, subprocess, sys, sysconfig
 from fastcore.xtras import Path, loads_jsonl
 from .venv import Venv
 
+def _install_env():
+    "Standalone cargo develop can install into the running Python's prefix without an active venv."
+    return Venv.active(required=False) or Venv(sys.prefix)
+
 class Project:
     """A checkout and its Python and Cargo settings, read once from `pyproject.toml`. `name` is None for checkouts without a Python package or with a template name.
 
@@ -51,7 +55,7 @@ class Project:
         *,
         profile:str=None, # Cargo profile; None uses `tool.fastws.dev-profile`, else `'release'`
         env:dict=None, # Extra environment variables for Cargo and any post-develop generator
-        local:bool=False, # Install the extension in-tree without modifying the active virtual environment?
+        local:bool=False, # Install the extension in-tree without modifying the installation prefix?
         post:bool=True, # Run any `post-develop-module` generator and copy wheel data?
     ):
         "Build and atomically install a mixed Rust/Python project's extension and opted-in binaries."
@@ -65,7 +69,7 @@ class Project:
             ext = self.py_src/Path(*module.split('.'))
             replace(lib, ext.with_name(ext.name + sysconfig.get_config_var('EXT_SUFFIX')))
         if not local and binaries:
-            scripts = Venv.active().bin
+            scripts = _install_env().bin
             for m in artifacts:
                 if exe := m.get('executable'): replace(Path(exe), scripts/Path(exe).name)
         if post: self.post_develop(env=env, local=local)
@@ -74,9 +78,9 @@ class Project:
         self,
         *,
         env:dict=None, # Extra environment variables for any post-develop generator
-        local:bool=False, # Skip copying wheel data into the active virtual environment?
+        local:bool=False, # Skip copying wheel data into the installation prefix?
     )->bool: # True if a `post-develop-module` generator ran
-        "Run any `post-develop-module` generator and copy wheel data into the active venv."
+        "Run any `post-develop-module` generator and copy wheel data into the installation prefix."
         ran = False
         if generator := self.fastws.get('post-develop-module'):
             gen_env = os.environ | (env or {})
@@ -85,7 +89,7 @@ class Project:
             ran = True
         # Editable builds through `build_backend` don't install the wheel's data files, which a wheel install puts under the prefix.
         if not local and self.data and (data := self.data/'data').is_dir():
-            venv = Venv.active()
+            venv = _install_env()
             for f in data.rglob('*'):
                 if f.is_file(): replace(f, venv.path/f.relative_to(data))
         return ran
