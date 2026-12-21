@@ -223,7 +223,7 @@ ws-build --project solveit  # only this package and its transitive workspace dep
 
 ### `cargo develop`
 
-Build a mixed Rust/Python project's extension and opted-in binaries and atomically install them into the editable source package and active venv:
+Build and atomically install a project's Rust extension and opted-in binaries:
 
 ```bash
 cargo develop
@@ -232,7 +232,9 @@ cargo develop --path /path/to/project
 cargo develop --profile quick
 ```
 
-Run from the project root, or give its directory with `--path`. The command reads `python-source`, `module-name`, `manifest-path`, `bindings` and features from `[tool.maturin]`. `[tool.fastws] dev-profile = "quick"` selects a project's default for `cargo develop` (otherwise `release`). An explicit `--profile NAME` overrides the project default. Mixed projects must produce a `cdylib` and set `python-source`; `bindings = "bin"` projects build and install their binary targets directly into the active venv. Pass `--local` in a Git worktree to install the compiled extension inside `<root>/<python-source>/` without modifying `.venv`.
+Run from the project root, or give its directory with `--path`. The command reads `python-source`, `module-name`, `manifest-path`, `bindings` and features from `[tool.maturin]`. `[tool.fastws] dev-profile = "quick"` selects a project's default for `cargo develop` (otherwise `release`). An explicit `--profile NAME` overrides the project default. Mixed projects must produce a `cdylib` and set `python-source`. Projects with `bindings = "bin"` install binaries without an extension.
+
+`cargo develop` installs the extension in the editable source package. It installs binaries and wheel data under `VIRTUAL_ENV` if set, otherwise under the running Python's `sys.prefix`. With system Python this can be a system-wide directory. Use `--local` in a Git worktree to install only the extension under `<root>/<python-source>/`. `ws-sync` still requires a virtual environment to install Python projects.
 
 In Python, use `Project` for one checkout. Workspace discovery, dependency selection, editable installation and Cargo builds share the `pyproject.toml` settings read at construction. The standalone `fastws.cargo` functions `cargo`, `members` and `sources` also work in Rust projects without Python packaging.
 
@@ -255,9 +257,9 @@ Cargo must already build a loadable Python extension. For PyO3 extension-module 
 
 For reusable Rust libraries, keep the core crate Python-free and put PyO3 in an unpublished `py/` binding crate. Set the workspace's `default-members = [".", "py"]` and maturin's `manifest-path = "py/Cargo.toml"`. The binding crate should produce `["cdylib", "rlib"]` with `test = false`. Both commands then reuse the ordinary core and binding libraries. Rust unit tests still compile a separate `cfg(test)` executable; integration tests reuse the ordinary library. `cargo develop` does not change the project's Cargo configuration or its test layout.
 
-Set `native-binaries = true` under `[tool.fastws]` to build and install the binary targets of the workspace's default members into the active venv alongside the extension. A binary can live in its own member crate, such as a `cli/` crate beside `py/`, listed in `default-members`. maturin's sdist keeps only the members that the extension depends on, so a wheel built from the sdist lacks a binary from such a crate. Cargo reports the executable paths; there is no separate list of binary names.
+Set `native-binaries = true` under `[tool.fastws]` to build and install the binary targets of the workspace's default members alongside the extension. A binary can live in its own member crate, such as a `cli/` crate beside `py/`, listed in `default-members`. maturin's sdist keeps only the members that the extension depends on, so a wheel built from the sdist lacks a binary from such a crate. Cargo reports the executable paths; there is no separate list of binary names.
 
-`cargo develop` also copies the `data/` subdirectory of `[tool.maturin].data` into the active venv, as a wheel install does. For example, `data/share/jupyter/kernels/<name>/kernel.json` is installed as `share/jupyter/kernels/<name>/kernel.json`, where Jupyter finds the kernel. `cargo develop` installs the binaries it builds, not the staged copies in `scripts/`.
+`cargo develop` also copies the `data/` subdirectory of `[tool.maturin].data` under the installation prefix, as a wheel install does. For example, `data/share/jupyter/kernels/<name>/kernel.json` is installed as `share/jupyter/kernels/<name>/kernel.json`, where Jupyter finds the kernel. `cargo develop` installs the binaries it builds, not the staged copies in `scripts/`.
 
 Set `post-develop-module = "package.generator"` under `[tool.fastws]` to run a generator after installing the native extension and binaries, before copying wheel data. It runs with the current Python in a fresh process from the project root, including when Cargo reuses its build. A failure stops `cargo develop` or `ws-sync`. Use it for generated files that need the rebuilt extension's metadata.
 
