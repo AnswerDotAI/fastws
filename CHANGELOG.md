@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.0.49
+
+### New Features
+
+- Add ws-index and share workspace discovery ([#81](https://github.com/AnswerDotAI/fastws/pull/81)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.48
 
 ### New Features
