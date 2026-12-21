@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.0.51
+
+### Bug Fixes
+
+- Restore cargo develop support for system Python ([#83](https://github.com/AnswerDotAI/fastws/pull/83)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.50
 
 ### New Features
