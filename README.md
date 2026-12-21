@@ -234,12 +234,12 @@ cargo develop --profile quick
 
 Run from the project root, or give its directory with `--path`. The command reads `python-source`, `module-name`, `manifest-path`, `bindings` and features from `[tool.maturin]`. `[tool.fastws] dev-profile = "quick"` selects a project's default for `cargo develop` (otherwise `release`). An explicit `--profile NAME` overrides the project default. Mixed projects must produce a `cdylib` and set `python-source`; `bindings = "bin"` projects build and install their binary targets directly into the active venv. Pass `--local` in a Git worktree to install the compiled extension inside `<root>/<python-source>/` without modifying `.venv`.
 
-In Python, create a `CargoProject` once per project. `build`, `develop`, `post_develop` and `stage_binaries` share the `pyproject.toml` settings read at construction. The standalone `cargo`, `members` and `sources` functions also work in Rust projects without Python packaging.
+In Python, use `Project` for one checkout. Workspace discovery, dependency selection, editable installation and Cargo builds share the `pyproject.toml` settings read at construction. The standalone `fastws.cargo` functions `cargo`, `members` and `sources` also work in Rust projects without Python packaging.
 
 ```python
-from fastws.cargo import CargoProject
+from fastws import Project
 
-project = CargoProject('.')
+project = Project('.')
 project.develop(local=True)
 ```
 

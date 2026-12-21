@@ -1,5 +1,5 @@
 import json, shutil, subprocess, tarfile, pytest, fastws.core as core
-from fastws.cargo import CargoProject, _maturin_flags, _zig_target
+from fastws.cargo import Project, _maturin_flags, _zig_target
 from pathlib import Path
 
 
@@ -45,7 +45,7 @@ wasm-package = { name = "@example/unused-wasm", path = "wasm/pkg" }''')
     ws = core._discover(*core._ws_entries(root))
     assert root_wasm.resolve() in ws.js and (root_wasm/'wasm/pkg').resolve() not in ws.js
     py, packages, _ = core._build_selection(ws, 'APP')
-    assert {n for n,d in py} == {'app', 'my-lib', 'external', 'unused-wasm', 'root-wasm'}
+    assert {p.name for p in py} == {'app', 'my-lib', 'external', 'unused-wasm', 'root-wasm'}
     assert set(packages) == {frontend, assets, root_wasm.resolve(), (used_wasm/'wasm/pkg').resolve()}
     assert (unused_wasm/'wasm/pkg').resolve() not in packages
     assert set(core._build_selection(ws, '@example/unused-wasm')[1]) == {(unused_wasm/'wasm/pkg').resolve()}
@@ -151,7 +151,7 @@ def test_build_diagnostics(tmp_path, capfd, monkeypatch, body, diagnostic):
     (tmp_path/'dep/src/lib.rs').write_text(f'pub fn run() {{ {body} }}')
     (tmp_path/'.cargo').mkdir()
     (tmp_path/'.cargo/config.toml').write_text('[term]\nquiet = true\n')
-    project = CargoProject(tmp_path)
+    project = Project(tmp_path)
     if diagnostic == 'error':
         with pytest.raises(subprocess.CalledProcessError): project.build()
     else: assert [m['target']['name'] for m in project.build()] == ['app']

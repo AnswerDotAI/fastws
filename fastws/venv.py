@@ -70,18 +70,18 @@ class Venv:
         return cfg.get('include-system-site-packages', '').lower()=='true'
 
     def owned_editables(self, projects):
-        "Names installed as editables from the corresponding (name, directory) pairs."
+        "Names installed as editables from these projects."
         if not projects or not (site := self.site_packages): return []
         installed = {}
         for dist in importlib.metadata.distributions(path=[str(site)]):
             if name := dist.name: installed.setdefault(canonicalize_name(name), dist)
-        return [name for name,d in projects if (dist := installed.get(canonicalize_name(name))) and _editable_path(dist)==d.resolve()]
+        return [p.name for p in projects if (dist := installed.get(canonicalize_name(p.name))) and _editable_path(dist)==p.root]
 
     def install(self, root, projects, upgrade=False):
         "Install workspace projects as editables with pip or uv."
         from .build_backend import METADATA_ONLY
         py = str(self.python)
-        specs = [f"{d}[{','.join(sorted(extras))}]" if extras else str(d) for _, d, extras in projects]
+        specs = [f"{p.root}[{','.join(sorted(p.extras))}]" if p.extras else str(p.root) for p in projects]
         if self.system_site_packages:
             editables = [arg for spec in specs for arg in ("-e", spec)]
             return subprocess.run([py, "-m", "pip", "install", "-C", f"{METADATA_ONLY}=1", "-C", "editable_mode=compat", *editables], cwd=root, check=True)
@@ -89,8 +89,7 @@ class Venv:
         if not _uv_sets_editable_mode(root): cmd += ["-C", "editable_mode=compat"]
         if upgrade: cmd.append("-U")
         if (overrides := root/"overrides.txt").is_file(): cmd += ["--overrides", str(overrides)]
-        backend_pkgs = sorted({name for name, d, _ in projects
-            if (d/"pyproject.toml").read_toml().get("build-system", {}).get("build-backend") == "fastws.build_backend"})
+        backend_pkgs = sorted({p.name for p in projects if p.backend == "fastws.build_backend"})
         if backend_pkgs:
             use_no_iso = self.path == Path(sys.prefix).resolve() and importlib.util.find_spec("maturin") is not None
             for pkg in backend_pkgs:
