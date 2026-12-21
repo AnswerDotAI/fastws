@@ -66,7 +66,7 @@ def _release_repos(root, entries, project, nodeps):
     excl = {e.casefold() for e in _fastws_cfg(root).get("release_exclude", [])}
     return {r:name for r,_,_ in entries if (name := _repo_dir(r)).casefold() not in excl}
 
-def _skip_pats(skip=None, root: Path|None = None) -> list[re.Pattern]:
+def _skip_pats(skip, root: Path|None = None) -> list[re.Pattern]:
     "Compiled skip patterns: defaults + `[tool.fastws].release_skip` from the workspace `fastws.toml` (or `pyproject.toml`) + `skip`."
     pats = list(DEFAULT_SKIP)
     pats += _fastws_cfg(root or _ws_root()).get("release_skip", [])

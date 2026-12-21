@@ -1,5 +1,5 @@
 import json, shutil, subprocess, tarfile, pytest, fastws.core as core
-from fastws.cargo import build, _maturin_flags, _zig_target
+from fastws.cargo import CargoProject, _maturin_flags, _zig_target
 from pathlib import Path
 
 
@@ -42,15 +42,15 @@ wasm-package = { name = "@example/unused-wasm", path = "wasm/pkg" }''')
     assets.mkdir(parents=True)
     (assets.parent/'package.json').write_text('{"private":true,"workspaces":["assets"]}')
     (assets/'package.json').write_text('{"name":"@example/assets","version":"1.0.0"}')
-    members = core._js_dirs(root)
-    assert root_wasm.resolve() in members and (root_wasm/'wasm/pkg').resolve() not in members
-    py, packages, _ = core._build_selection(root, 'repos.txt', 'APP')
+    ws = core._discover(*core._ws_entries(root))
+    assert root_wasm.resolve() in ws.js and (root_wasm/'wasm/pkg').resolve() not in ws.js
+    py, packages, _ = core._build_selection(ws, 'APP')
     assert {n for n,d in py} == {'app', 'my-lib', 'external', 'unused-wasm', 'root-wasm'}
     assert set(packages) == {frontend, assets, root_wasm.resolve(), (used_wasm/'wasm/pkg').resolve()}
     assert (unused_wasm/'wasm/pkg').resolve() not in packages
-    assert set(core._build_selection(root, 'repos.txt', '@example/unused-wasm')[1]) == {(unused_wasm/'wasm/pkg').resolve()}
-    assert set(core._build_selection(root, 'repos.txt', '@example/assets')[1]) == {assets}
-    with pytest.raises(SystemExit, match='No workspace project'): core._build_selection(root, 'repos.txt', 'missing')
+    assert set(core._build_selection(ws, '@example/unused-wasm')[1]) == {(unused_wasm/'wasm/pkg').resolve()}
+    assert set(core._build_selection(ws, '@example/assets')[1]) == {assets}
+    with pytest.raises(SystemExit, match='No workspace project'): core._build_selection(ws, 'missing')
 
 
 def _write_cached_vp_shared(root):
@@ -108,7 +108,7 @@ console.log('bundled app');
     (app/'frontend'/'package.json').write_text(json.dumps(dict(name='priv-fe', version='0.0.0', private=True,
         scripts={'build': 'node -e "require(\'node:fs\').writeFileSync(\'built.txt\', \'ok\')"'})))
     _write_cached_vp_shared(tmp_path)
-    core._sync_ws_pnpm_workspace(tmp_path, core._js_dirs(tmp_path))
+    core._sync_ws_pnpm_workspace(tmp_path, core._discover(*core._ws_entries(tmp_path)).js)
     core._sync_ws_package_json(tmp_path)
     def build(): core.ws_build(workspace=str(tmp_path), project='office-app', workers=2)
     build()
@@ -151,9 +151,10 @@ def test_build_diagnostics(tmp_path, capfd, monkeypatch, body, diagnostic):
     (tmp_path/'dep/src/lib.rs').write_text(f'pub fn run() {{ {body} }}')
     (tmp_path/'.cargo').mkdir()
     (tmp_path/'.cargo/config.toml').write_text('[term]\nquiet = true\n')
+    project = CargoProject(tmp_path)
     if diagnostic == 'error':
-        with pytest.raises(subprocess.CalledProcessError): build(tmp_path)
-    else: assert [m['target']['name'] for m in build(tmp_path)] == ['app']
+        with pytest.raises(subprocess.CalledProcessError): project.build()
+    else: assert [m['target']['name'] for m in project.build()] == ['app']
     stderr = capfd.readouterr().err
     if diagnostic: assert f'[dep] dep/src/lib.rs:1:' in stderr and f': {diagnostic}:' in stderr
     else: assert 'lib.rs:' not in stderr

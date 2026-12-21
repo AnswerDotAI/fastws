@@ -29,7 +29,7 @@ dev = [
   "fastship",
   "build",
   "twine",
-  "nlines>=0.1.1",
+  "nlines>=0.1.2",
   "pytest",
   "pytest-asyncio",
 ]
@@ -45,6 +45,7 @@ cargo-stage = "fastws.core:cargo_stage"
 ws-setup = "fastws.core:ws_setup"
 ws-clone = "fastws.core:ws_clone"
 ws-pull = "fastws.core:ws_pull"
+ws-index = "fastws.core:ws_index"
 ws-status = "fastws.core:ws_status"
 ws-branches = "fastws.core:ws_branches"
 ws-build = "fastws.core:ws_build"

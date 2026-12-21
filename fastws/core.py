@@ -5,24 +5,27 @@ Each command is exposed both as a `ws-*` or `cargo-*` CLI entry point and as a P
 # - order: 2
 # - title: Workspace commands
 
-__all__ = ["ws_setup", "ws_clone", "ws_pull", "ws_status", "ws_branches", "ws_build", "ws_sync", "ws_add", "ws_remove", "cargo_develop", "cargo_stage", "cargo_setup"]
+__all__ = ["ws_setup", "ws_clone", "ws_pull", "ws_index", "ws_status", "ws_branches", "ws_build", "ws_sync", "ws_add", "ws_remove",
+           "cargo_develop", "cargo_stage", "cargo_setup"]
 
-import asyncio, fnmatch, importlib.metadata, importlib.util, json, os, re, shlex, shutil, subprocess, sys, tarfile, time, urllib.parse, urllib.request
+import asyncio, fnmatch, json, os, re, shlex, shutil, subprocess, sys, tarfile, time
 from pathlib import Path
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
+from functools import cached_property, partial
 from tempfile import TemporaryDirectory
 
-from fastcore.basics import AttrDict, groupby
+from fastcore.basics import AttrDict, groupby, partition
 from fastcore.parallel import parallel_async, parallel_async_gen
-from fastcore.script import call_parse
+from fastcore.script import call_parse, is_cli
 from fastcore.xdg import xdg_cache_home
-from fastcore.xtras import dumps_toml, read_config_file, repo_details, write_if_changed
+from fastcore.xtras import dumps_toml, repo_details, write_if_changed
 from fastgit import Git
 from ghapi.core import EMPTY_TREE_SHA, dep_key
 from packaging.utils import canonicalize_name
 import tomllib, yaml
+from .cargo import CargoProject, ConfigError, _cargo_command
+from .venv import Venv
 
 def _is_repo_line(line):
     return bool(line.strip()) and not line.lstrip().startswith('#')
@@ -47,8 +50,8 @@ def _parse_repo_line(line: str) -> tuple[str, str|None, set[str]]:
     location = fields[1] if len(fields)>1 else None
     return repo, location, {canonicalize_name(e) for e in extras.split(',')} if extras else set()
 
-def _load_repos(repos_file: str = "repos.txt") -> list[str]:
-    return [_parse_repo_line(l)[0] for l in _repo_lines(repos_file)] if Path(repos_file).exists() else []
+def _load_repos(repos_file: Path) -> list[str]:
+    return [_parse_repo_line(l)[0] for l in _repo_lines(repos_file)] if repos_file.exists() else []
 
 def _local_repos_path(repos_file) -> Path:
     p = Path(repos_file)
@@ -115,14 +118,15 @@ def _normalize_repo(repo: str) -> str:
     if re.fullmatch(r"[^/\s]+/[^/\s]+", repo): return repo
     raise SystemExit(f"Invalid repo: {repo}. Expected owner/repo or GitHub URL")
 
-def _fastws_cfg(root: Path) -> dict:
+def _fastws_cfg(root: Path, pyproject=None) -> dict:
     "Workspace `fastws.toml` (top-level keys) or `[tool.fastws]` from `pyproject.toml` (empty when absent)."
     cfg = root/"fastws.toml"
     if cfg.exists():
         data = cfg.read_toml()
         return data.get("tool", {}).get("fastws", data)
     pyproj = root/"pyproject.toml"
-    return pyproj.read_toml().get("tool", {}).get("fastws", {}) if pyproj.exists() else {}
+    if pyproject is None: pyproject = pyproj.read_toml() if pyproj.exists() else {}
+    return pyproject.get("tool", {}).get("fastws", {})
 
 def _matches_ws(name: str, pattern: str) -> bool:
     pattern = pattern.strip()
@@ -134,7 +138,7 @@ def _project_dirs(root: Path, manifest="", members=("*",), exclude=()) -> list[P
     return [d for d in dirs if d.is_dir() and (not manifest or (d/manifest).is_file())
         and not any(_matches_ws(os.path.relpath(d, root), e) for e in exclude)]
 
-def _add_repo(repos_path: Path, repo: str, location=None, extras=()) -> bool:
+def _add_repo(repos_path: Path, repo: str, location, extras) -> bool:
     "Append one personal entry unless either repo list already contains it."
     local = _local_repos_path(repos_path)
     key = _repo_key(repo)
@@ -153,14 +157,16 @@ def _remove_from_repos_file(path: Path, keys: set[str]):
     kept = [l for l in lines if not _is_repo_line(l) or _repo_key(_parse_repo_line(l)[0]) not in keys]
     if len(kept) != len(lines): path.write_text(''.join(kept), newline='')
 
-def _project_name(d: Path) -> str|None:
-    "Python project at the checkout root, skipping templates."
+def _pyproject(d: Path) -> dict|None:
     path = d/'pyproject.toml'
     if not path.is_file(): return None
-    try: data = path.read_toml()
+    try: return path.read_toml()
     except tomllib.TOMLDecodeError:
         print(f"Skipping invalid TOML: {path}")
-        return None
+
+def _project_name(data) -> str|None:
+    "Python project at the checkout root, skipping templates."
+    if data is None: return
     name = data.get("project", {}).get("name")
     if isinstance(name, str) and name and '{' not in name and '}' not in name: return name
 
@@ -168,130 +174,6 @@ def _is_excluded(root: Path, d: Path, exclude) -> bool:
     if not exclude: return False
     rel = os.path.relpath(d.resolve(), root.resolve())
     return any(_matches_ws(rel, e) or _matches_ws(d.name, e) for e in exclude)
-
-def _workspace_projects(root: Path, entries):
-    "Python projects at listed checkout roots, with their selected extras."
-    exclude = _fastws_cfg(root).get("exclude", [])
-    return [(name, d.resolve(), extras) for _, d, extras in entries
-            if not _is_excluded(root, d, exclude) and (name := _project_name(d))]
-
-def _venv_bin(venv: Path) -> Path: return venv/("Scripts" if os.name == "nt" else "bin")
-def _venv_python(venv: Path) -> Path: return _venv_bin(venv)/("python.exe" if os.name == "nt" else "python")
-
-def _active_venv(root: Path = None, *, required: bool = True) -> Path|None:
-    "Active virtual environment (`VIRTUAL_ENV`, else current venv); refuses when `<root>/.venv` exists and differs."
-    if env := os.environ.get("VIRTUAL_ENV"): venv = Path(env).expanduser().resolve()
-    elif sys.prefix != sys.base_prefix: venv = Path(sys.prefix).resolve()
-    elif required:
-        hint = root/".venv" if root and (root/".venv").is_dir() else "the workspace venv"
-        raise SystemExit(f"No active virtual environment: activate {hint} first.")
-    else: return None
-    if root and (ws_venv := root/".venv").is_dir() and ws_venv.resolve() != venv:
-        raise SystemExit(f"Active venv ({venv}) differs from {ws_venv.resolve()}: activate {ws_venv} first.")
-    return venv
-
-def _site_packages(venv: Path) -> Path|None:
-    cands = sorted(venv.glob("lib/python*/site-packages")) + sorted(venv.glob("Lib/site-packages"))
-    return cands[0] if cands else None
-
-def _uses_system_site_packages(venv: Path) -> bool:
-    "True when `venv/pyvenv.cfg` enables `include-system-site-packages`."
-    cfg = read_config_file(venv/'pyvenv.cfg', sectionless=True, interpolation=None)
-    return cfg.get('include-system-site-packages', '').lower()=='true'
-
-def _uv_sets_editable_mode(root: Path) -> bool:
-    "True when uv's config already defines `editable_mode` under `config-settings` (passing `-C` again duplicates it into a list)."
-    cfg_dir = Path(os.environ.get("XDG_CONFIG_HOME", Path.home()/".config")).expanduser()
-    proj_cfg = (root/"uv.toml", ()) if (root/"uv.toml").exists() else (root/"pyproject.toml", ("tool", "uv"))
-    for p, path in (proj_cfg, (cfg_dir/"uv/uv.toml", ())):
-        if not p.exists(): continue
-        try: data = p.read_toml()
-        except tomllib.TOMLDecodeError: continue
-        for k in path: data = data.get(k, {})
-        if "editable_mode" in (data.get("config-settings") or {}) or "editable_mode" in (data.get("pip", {}).get("config-settings") or {}): return True
-    return False
-
-def _install_cmd(root: Path, venv: Path, projects, *, upgrade: bool = False) -> tuple[list[str], str|None]:
-    "Return the editable install command and its stdin."
-    from .build_backend import METADATA_ONLY
-    py = str(_venv_python(venv))
-    specs = [f"{d}[{','.join(sorted(extras))}]" if extras else str(d) for _, d, extras in projects]
-    if _uses_system_site_packages(venv):
-        editables = [arg for spec in specs for arg in ("-e", spec)]
-        return [py, "-m", "pip", "install", "-C", f"{METADATA_ONLY}=1", "-C", "editable_mode=compat", *editables], None
-    cmd = ["uv", "pip", "install", "--python", py]
-    if not _uv_sets_editable_mode(root): cmd += ["-C", "editable_mode=compat"]
-    if upgrade: cmd.append("-U")
-    if (overrides := root/"overrides.txt").is_file(): cmd += ["--overrides", str(overrides)]
-    backend_pkgs = sorted({name for name, d, _ in projects
-        if (d/"pyproject.toml").read_toml().get("build-system", {}).get("build-backend") == "fastws.build_backend"})
-    if backend_pkgs:
-        use_no_iso = venv == Path(sys.prefix).resolve() and importlib.util.find_spec("maturin") is not None
-        for pkg in backend_pkgs:
-            cmd += ["--config-settings-package", f"{pkg}:{METADATA_ONLY}=1"]
-            if use_no_iso: cmd += ["--no-build-isolation-package", pkg]
-    # uv forces a reinstall for each source tree passed directly on the command line.
-    return cmd + ["-r", "-"], "".join(f"-e {spec}\n" for spec in specs)
-
-def _editable_owned_by(venv: Path, name: str, d: Path) -> bool:
-    "True when `name` is installed in `venv` as an editable checkout at `d`."
-    if not (site := _site_packages(venv)): return False
-    key, target = _pkg_key(name), d.resolve()
-    for dist in importlib.metadata.distributions(path=[str(site)]):
-        if not dist.name or _pkg_key(dist.name) != key: continue
-        if not (raw := dist.read_text("direct_url.json")): return False
-        data = json.loads(raw)
-        if not data.get("dir_info", {}).get("editable"): return False
-        url = data.get("url", "")
-        if not url.startswith("file://"): return False
-        p = Path(urllib.request.url2pathname(urllib.parse.urlparse(url).path)).resolve()
-        return p == target
-    return False
-
-def _uninstall_packages(venv: Path, names: list[str]):
-    py = str(_venv_python(venv))
-    cmd = [py, "-m", "pip", "uninstall", "-y", *names] if _uses_system_site_packages(venv) else ["uv", "pip", "uninstall", "--python", py, *names]
-    subprocess.run(cmd, check=True)
-
-def _write_pytest_pth(venv: Path):
-    if site := _site_packages(venv):
-        write_if_changed(site/"_fastws_pytest.pth", 'import os; os.environ.setdefault("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")\n')
-
-_CLEAN_ENV_VARS = ("UV_PROJECT_ENVIRONMENT", "UV_PROJECT", "UV_WORKING_DIR", "UV_CONSTRAINT", "PIP_CONSTRAINT", "PYTHONNOUSERSITE", "RUSTYGATE_ENV_DIR", "JUPYGATE_ENV_DIR")
-
-def _setup_env(venv: Path) -> dict:
-    "Clean child environment for `ws_setup`: activates `venv`, strips prior venv `bin` from `PATH`, and clears inherited constraints."
-    bindir = _venv_bin(venv)
-    env = {k: v for k, v in os.environ.items() if k not in _CLEAN_ENV_VARS}
-    env["VIRTUAL_ENV"] = str(venv)
-    drop = {bindir.resolve()}
-    if cur := os.environ.get("VIRTUAL_ENV"): drop.add(_venv_bin(Path(cur).expanduser()).resolve())
-    rest = [p for p in env.get("PATH", "").split(os.pathsep) if p and Path(p).expanduser().resolve() not in drop]
-    env["PATH"] = os.pathsep.join([str(bindir), *rest])
-    return env
-
-_ACTIVATE_CLEAN = r"""
-# fastws clean-env: isolate from ambient production constraints and prior venv PATH
-_FASTWS_PREV_VENV="${_FASTWS_PREV_VENV%/}"
-if [ -n "${_FASTWS_PREV_VENV-}" ] && [ "$_FASTWS_PREV_VENV" != "$VIRTUAL_ENV" ]; then
-    _p=":$PATH:"
-    while [ "${_p#*:"$_FASTWS_PREV_VENV/bin":}" != "$_p" ]; do
-        _p="${_p%%:"$_FASTWS_PREV_VENV/bin":*}:${_p#*:"$_FASTWS_PREV_VENV/bin":}"
-    done
-    _p="${_p#:}"; PATH="${_p%:}"; export PATH; unset _p
-fi
-unset _FASTWS_PREV_VENV PIP_CONSTRAINT UV_CONSTRAINT PYTHONNOUSERSITE RUSTYGATE_ENV_DIR JUPYGATE_ENV_DIR
-hash -r 2>/dev/null || true
-"""
-
-def _patch_activate(venv: Path):
-    "Patch `<venv>/bin/activate` so sourcing it clears inherited constraints and prior unactivated venv PATH."
-    act = venv/"bin"/"activate"
-    if not act.is_file(): return
-    text = act.read_text()
-    if "# fastws clean-env:" in text: return
-    text = text.replace("deactivate nondestructive", '_FASTWS_PREV_VENV="${VIRTUAL_ENV-}"\ndeactivate nondestructive', 1)
-    act.write_text(text.rstrip() + "\n" + _ACTIVATE_CLEAN.lstrip())
 
 async def _clone_one(repo: str, d: Path) -> str|None:
     if d.exists(): return
@@ -319,7 +201,7 @@ async def _pull_one(d: Path) -> str:
         return f"✓ {d.name}" + (f"\n{out}" if out else "")
     except subprocess.CalledProcessError as e: return f"✗ {d}: {e.stderr.strip()}"
 
-async def _pull(dirs: list[Path], workers: int = 64):
+async def _pull(dirs: list[Path], workers: int):
     async for _, res in parallel_async_gen(_pull_one, dirs, n_workers=workers): print(res)
 
 def _repo_query(gql, spec: str, branch: str, check_pr: bool):
@@ -375,7 +257,7 @@ def _warn_merged(merged):
     for d, branch, num, base in merged:
         print(f"⚠️  {d.name}: on '{branch}' (PR #{num} merged into {base})")
 
-async def _pull_changed(dirs: list[Path], workers: int = 64) -> list:
+async def _pull_changed(dirs: list[Path], workers: int) -> list:
     merged = []
     try: dirs, merged = await _changed_dirs(dirs)
     except Exception: pass
@@ -387,51 +269,51 @@ def _prepend_path(env: dict, *dirs: Path):
     add = [str(d) for d in dirs if d.is_dir() and str(d) not in cur]
     if add: env["PATH"] = os.pathsep.join(add + cur)
 
-def _setup_tools(root: Path, repos_file: str = "repos.txt", env: dict = None) -> tuple[list[str], dict]:
+def _unmanaged(manager, tools, which=shutil.which):
+    for tool in tools:
+        path = which(tool)
+        if not path or not os.path.samefile(path, manager): yield tool, path
+
+def _wasm_installed(rustup, env=None):
+    installed = subprocess.run([rustup, "target", "list", "--installed"], capture_output=True, text=True, env=env, check=True)
+    return "wasm32-unknown-unknown" in installed.stdout.splitlines()
+
+def _setup_tools(root: Path, repos_file: str, env: dict = None) -> tuple[list[str], dict]:
     "Check workspace toolchain and sccache prerequisites, installing or configuring anything missing."
     env = dict(os.environ if env is None else env)
     which = lambda cmd: shutil.which(cmd, path=env.get("PATH", ""))
     actions = []
     has_rust = bool(_crate_dirs(root))
-    wasm_pkgs = _wasm_packages(root, repos_file)
-    js_members = _js_dirs(root, repos_file)
-    if has_rust or wasm_pkgs:
-        if not which("rustup") and (wasm_pkgs or not which("cargo")):
-            if os.name == "nt": raise SystemExit("Install rustup from https://rustup.rs, then rerun ws-setup.")
-            subprocess.run(["sh", "-c", "curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable"], env=env, check=True)
-            _prepend_path(env, Path(env.get("CARGO_HOME", Path.home()/".cargo"))/"bin")
-            actions.append("installed rustup (stable)")
-        if rustup := which("rustup"):
-            if wasm_pkgs:
-                for tool in "rustc", "cargo":
-                    p = which(tool)
-                    if not (p and os.path.samefile(p, rustup)):
-                        print(f"⚠️  {tool} resolves to {p or 'nothing'} rather than rustup; put $HOME/.cargo/bin first on PATH.")
-                installed = subprocess.run([rustup, "target", "list", "--installed"], capture_output=True, text=True, env=env, check=True).stdout.splitlines()
-                if "wasm32-unknown-unknown" not in installed:
-                    subprocess.run([rustup, "target", "add", "wasm32-unknown-unknown"], env=env, check=True)
-                    actions.append("added wasm32-unknown-unknown target")
-        if has_rust:
-            if not which("sccache"):
-                if cargo := which("cargo"):
-                    subprocess.run([cargo, "install", "sccache", "--locked"], env=env, check=True)
-                    actions.append("installed sccache")
-                else: print("⚠️  cargo not found; install Rust first, then rerun ws-setup to install sccache.")
-            if _sync_cargo_wrapper(root, env=env): actions.append("configured sccache")
-    if js_members:
+    ws = _discover(*_ws_entries(root, repos_file))
+    if (has_rust or ws.wasm) and not which("rustup") and (ws.wasm or not which("cargo")):
+        if os.name == "nt": raise SystemExit("Install rustup from https://rustup.rs, then rerun ws-setup.")
+        subprocess.run(["sh", "-c", "curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable"], env=env, check=True)
+        _prepend_path(env, Path(env.get("CARGO_HOME", Path.home()/".cargo"))/"bin")
+        actions.append("installed rustup (stable)")
+    if ws.wasm and (rustup := which("rustup")):
+        for tool, path in _unmanaged(rustup, ("rustc", "cargo"), which):
+            print(f"⚠️  {tool} resolves to {path or 'nothing'} rather than rustup; put $HOME/.cargo/bin first on PATH.")
+        if not _wasm_installed(rustup, env):
+            subprocess.run([rustup, "target", "add", "wasm32-unknown-unknown"], env=env, check=True)
+            actions.append("added wasm32-unknown-unknown target")
+    if has_rust:
+        if not which("sccache"):
+            if cargo := which("cargo"):
+                subprocess.run([cargo, "install", "sccache", "--locked"], env=env, check=True)
+                actions.append("installed sccache")
+            else: print("⚠️  cargo not found; install Rust first, then rerun ws-setup to install sccache.")
+        if _CargoConfig(root).sync_wrapper(env): actions.append("configured sccache")
+    if ws.js:
         if not which("vp"):
             if os.name == "nt": raise SystemExit("Install Vite+ from https://viteplus.dev, then rerun ws-setup.")
             subprocess.run(["sh", "-c", "curl -fsSL https://vite.plus | bash"], env=env, check=True)
             _prepend_path(env, Path.home()/".vite-plus/bin", Path.home()/".local/bin")
             actions.append("installed Vite+ (vp)")
-        if vp := which("vp"):
-            if any(not ((p := which(t)) and os.path.samefile(p, vp)) for t in ("node", "pnpm")):
-                subprocess.run([vp, "env", "on"], env=env, check=True)
-                actions.append("enabled Vite+ managed shims")
-                for t in ("node", "pnpm"):
-                    p = which(t)
-                    if not (p and os.path.samefile(p, vp)):
-                        print(f"⚠️  {t} still resolves to {p or 'nothing'} rather than vp; put Vite+'s bin dir first on PATH (e.g. ~/.config/vite-plus/env).")
+        if (vp := which("vp")) and any(_unmanaged(vp, ("node", "pnpm"), which)):
+            subprocess.run([vp, "env", "on"], env=env, check=True)
+            actions.append("enabled Vite+ managed shims")
+            for tool, path in _unmanaged(vp, ("node", "pnpm"), which):
+                print(f"⚠️  {tool} still resolves to {path or 'nothing'} rather than vp; put Vite+'s bin dir first on PATH (e.g. ~/.config/vite-plus/env).")
     return actions, env
 
 """## Setup, cloning, and status"""
@@ -453,12 +335,12 @@ def ws_setup(
         repo = _normalize_repo(repo)
         root.parent.mkdir(parents=True, exist_ok=True)
         Git(root.parent, raise_exc=True).clone(f'git@github.com:{repo}.git', str(root))
-        venv = root/'.venv'
-        bindir = _venv_bin(venv)
-        env = _setup_env(venv)
-        subprocess.run(['uv', 'venv', '--python', python, str(venv)], cwd=root, env=env, check=True)
-        _patch_activate(venv)
-        subprocess.run(['uv', 'pip', 'install', '--no-config', '--python', str(_venv_python(venv)), 'pip', 'fastws-cli>=0.0.45'], cwd=root, env=env, check=True)
+        venv = Venv(root/'.venv')
+        bindir = venv.bin
+        env = venv.child_env()
+        subprocess.run(['uv', 'venv', '--python', python, str(venv.path)], cwd=root, env=env, check=True)
+        venv.patch_activate()
+        subprocess.run(['uv', 'pip', 'install', '--no-config', '--python', str(venv.python), 'pip', 'fastws-cli>=0.0.45'], cwd=root, env=env, check=True)
         clone = [str(bindir/'ws-clone'), '--repos-file', repos_file]
         if workers: clone += ['--workers', str(workers)]
         subprocess.run(clone, cwd=root, env=env, check=True)
@@ -475,9 +357,11 @@ def ws_setup(
     if actions: print("Setup completed: " + ", ".join(actions))
     else: print(f"Workspace setup up to date: {root}")
 
-def _ws_entries(workspace: str = "", repos_file: str = "repos.txt") -> tuple[Path, list[tuple[str, Path, set[str]]]]:
+def _ws_entries(workspace: str|Path, repos_file: str = "repos.txt") -> tuple[Path, list[tuple[str, Path, set[str]]]]:
     root = _ws_root(workspace, repos_file)
     return root, _load_repo_entries(_resolve_path(root, repos_file), root)
+
+def _checkout_dirs(entries): return [d for _, d, _ in entries]
 
 def _repo_label(d: Path, root: Path) -> str:
     dr, rr = d.resolve(), root.resolve()
@@ -485,7 +369,7 @@ def _repo_label(d: Path, root: Path) -> str:
     try: return str(dr.relative_to(rr))
     except ValueError: return str(d)
 
-async def _repo_status(d: Path, root: Path, branches: bool, diff, skip: tuple[str, ...] = ()):
+async def _repo_status(d: Path, root: Path, branches: bool, diff, skip: tuple[str, ...]):
     if not (d/".git").exists(): return None
     g = Git(d, sync=False)
     label = _repo_label(d, root)
@@ -495,7 +379,7 @@ async def _repo_status(d: Path, root: Path, branches: bool, diff, skip: tuple[st
     if diff is None:
         paths = [f':(exclude,literal){s}' for s in ex]
         changes = await g.status("-s", u=bool(ex), __=paths, mute_errors=True) or ""
-        return (label, changes, unpushed) if (changes or unpushed) else None
+        return AttrDict(label=label, changes=changes, unpushed=unpushed) if (changes or unpushed) else None
     rev = None if await g.rev_parse("--verify", "HEAD", mute_errors=True) else EMPTY_TREE_SHA
     report = await asyncio.to_thread(diff, d, rev=rev)
     files = [_status_file(f) for f in report.files if not (f.status=='untracked' and f.path.startswith(ex))]
@@ -539,15 +423,6 @@ def _print_table(rows):
     widths = [max(map(len,col)) for col in zip(*table)]
     for line in table: print('  '.join(s.ljust(w) if i==0 else s.rjust(w) for i,(s,w) in enumerate(zip(line,widths))).rstrip())
 
-def _print_reviews(res, branches, summary, dirs, stat):
-    if summary: _print_table([_review_row(r, 'Repo', branches) for r in res])
-    if not (dirs or stat): return
-    for r in res:
-        print(f"\n=== {r.label} ===")
-        if dirs: _print_table(_dir_rows(r.files))
-        if stat: _print_table([_review_row(f, 'File') for f in sorted(r.files, key=_review_order)])
-        if r.unpushed: print(r.unpushed if branches else "unpushed commits")
-
 async def _branch_line(d: Path, root: Path, expected: str) -> str:
     label = _repo_label(d, root)
     if not d.exists(): return f"⚠️  {label}: directory not found"
@@ -573,7 +448,26 @@ async def ws_pull(
 ):
     "Pull updates for repos whose GitHub origin has moved (all repos when that can't be checked)."
     _, entries = _ws_entries(workspace, repos_file)
-    _warn_merged(await _pull_changed([d for _, d, _ in entries], workers))
+    _warn_merged(await _pull_changed(_checkout_dirs(entries), workers))
+
+def _code_index(root, *, optional=False):
+    try: from nlines import CodeIndex
+    except ImportError:
+        if optional: return
+        raise SystemExit("ws-index requires nlines. Install it with: pip install 'nlines>=0.1.2'") from None
+    return CodeIndex(root)
+
+@call_parse
+def ws_index(
+    workspace: str = "",  # Workspace root; defaults to cwd ancestors or active venv parent
+    repos_file: str = "repos.txt",  # Shared repo list for the CLI refresh
+):
+    "Open the cached workspace code index. The ws-index CLI refreshes it from the shared and local repo lists."
+    if not is_cli(ws_index): return _code_index(_ws_root(workspace, repos_file))
+    root, entries = _ws_entries(workspace, repos_file)
+    idx = _code_index(root)
+    n = idx.update(_checkout_dirs(entries))
+    print(f"{idx.path}: {n} files updated")
 
 async def _status_repos(workspace, repos_file, branches, detailed):
     diff = None
@@ -600,11 +494,15 @@ async def ws_status(
     "Show workspace changes and unpushed commits. Detailed views use nlines."
     detailed = stat or summary or dirs
     res = await _status_repos(workspace, repos_file, branches, detailed)
-    if detailed: return _print_reviews(res, branches, summary, dirs, stat)
-    for label, changes, unpushed in res:
-        print(f"\n=== {label} ===")
-        if changes: print(changes)
-        if unpushed: print(unpushed if branches else "unpushed commits")
+    if summary:
+        _print_table([_review_row(r, 'Repo', branches) for r in res])
+        if not (dirs or stat): return
+    for r in res:
+        print(f"\n=== {r.label} ===")
+        if not detailed and r.changes: print(r.changes)
+        if dirs: _print_table(_dir_rows(r.files))
+        if stat: _print_table([_review_row(f, 'File') for f in sorted(r.files, key=_review_order)])
+        if r.unpushed: print(r.unpushed if branches else "unpushed commits")
 
 @call_parse
 async def ws_branches(
@@ -614,7 +512,7 @@ async def ws_branches(
 ):
     "Check if all repos are on the expected branch."
     root, entries = _ws_entries(workspace, repos_file)
-    for line in await parallel_async(_branch_line, [d for _, d, _ in entries], root, expected, n_workers=64): print(line)
+    for line in await parallel_async(_branch_line, _checkout_dirs(entries), root, expected, n_workers=64): print(line)
 
 _BUILD_SKIP_DIRS = {".git", "__pycache__", ".venv", "node_modules", "dist", "build", "target", ".ipynb_checkpoints", ".pytest_cache", ".mypy_cache"}
 
@@ -652,20 +550,18 @@ def _dependency_dirs(start: Path, graph: dict) -> set[Path]:
         todo.extend(graph[d] - seen)
     return seen
 
-def _build_selection(root: Path, repos_file: str, project: str = None):
+def _build_selection(ws, project: str|None):
     "Python projects, JS metadata and JS dependency graph for the selected mixed-language closure."
-    entries = _load_repo_entries(_resolve_path(root, repos_file), root)
-    py = [(name, d) for name, d, _ in _workspace_projects(root, entries)]
-    wasm_pkgs = _wasm_packages(root, repos_file)
-    packages, js_graph = _js_graph(_js_dirs(root, repos_file), wasm_pkgs)
+    py = [(name, d) for name, d, _ in ws.projects]
+    packages, js_graph = _js_graph(ws)
+    if project is None: return py, packages, js_graph
     graph = {d: set(deps) for d,deps in js_graph.items()}
     names = {_pkg_key(n): d for n,d in py}
     for name, d in py:
-        data = (d/'pyproject.toml').read_toml()
+        data = ws.python[d]
         deps = data.get('project', {}).get('dependencies', []) + data.get('build-system', {}).get('requires', [])
         graph.setdefault(d, set()).update(names[key] for dep in deps if (key := _pkg_key(dep_key(dep))) in names)
-        graph[d].update(j for j in _js_package_specs(d) if j in packages)
-    if project is None: return py, packages, js_graph
+        graph[d].update(j for j in ws.nested.get(d, ()) if j in packages)
     matches = {d for n,d in py if _pkg_key(n) == _pkg_key(project)} | {d for d,p in packages.items() if p.get('name') == project}
     if not matches: raise SystemExit(f'No workspace project named {project}')
     if len(matches) > 1: raise SystemExit(f'Ambiguous workspace project {project}: {", ".join(map(str, sorted(matches)))}')
@@ -675,7 +571,6 @@ def _build_selection(root: Path, repos_file: str, project: str = None):
 @contextmanager
 def _cli_errors():
     "Exit without a traceback on command failures or missing settings, printing captured stderr and preserving command exit status."
-    from .cargo import ConfigError
     try: yield
     except subprocess.CalledProcessError as e:
         if e.stderr: print(e.stderr, file=sys.stderr, end='')
@@ -692,8 +587,7 @@ def cargo_develop(
     local: bool = False, # Install extension in-tree without modifying the active venv
 ):
     r"Build and install a mixed Rust/Python project's extension and opted-in binaries."
-    from .cargo import develop
-    with _cli_errors(): develop(Path(path).resolve(), profile=profile, local=local)
+    with _cli_errors(): CargoProject(Path(path).resolve()).develop(profile=profile, local=local)
 
 @call_parse(pos=['command'])
 def cargo_stage(
@@ -708,9 +602,8 @@ def cargo_stage(
     manylinux: str = '', # Target glibc version for `--zig`, e.g. `2_31` or `manylinux_2_31`
 ):
     r"Stage Python-free native binaries for maturin wheel builds."
-    from .cargo import stage_binaries
     with _cli_errors():
-        for dest in stage_binaries(Path(path).resolve(), profile or None, target or None, features,
+        for dest in CargoProject(Path(path).resolve()).stage_binaries(profile or None, target or None, features,
             all_features, no_default_features, zig=zig, manylinux=manylinux or None): print(f'Staged {dest}')
 
 @call_parse
@@ -723,54 +616,45 @@ def ws_build(
     project: str = None,  # Build only this package and its transitive workspace dependencies
 ):
     "Build Python sdists and npm tarballs, preparing generated JS assets first; unchanged artifacts are skipped and superseded versions pruned."
-    root = _ws_root(workspace, repos_file)
+    root, entries = _ws_entries(workspace, repos_file)
     out_path = _resolve_path(root, out)
     out_path.mkdir(parents=True, exist_ok=True)
-    wasm_pkgs = _wasm_packages(root, repos_file)
-    py, packages, js_graph = _build_selection(root, repos_file, project)
-    selected_wasm = {repo: (name, pkg_dir) for repo, (name, pkg_dir) in wasm_pkgs.items()
+    ws = _discover(root, entries)
+    py, packages, js_graph = _build_selection(ws, project)
+    selected_wasm = {repo: (name, pkg_dir) for repo, (name, pkg_dir) in ws.wasm.items()
         if pkg_dir in packages or (repo in packages and packages[repo].get('name') == name)}
     wasm_owner = {pkg_dir: repo for repo, (_, pkg_dir) in selected_wasm.items()}
     existing = {('sdist', n): paths for n,paths in _sdists_by_pkg(out_path).items()}
     existing.update({('npm', n): paths for n,paths in _npm_dists_by_pkg(out_path).items()})
     if selected_wasm:
-        _check_rustup(wasm=True)
+        _check_wasm_toolchain()
         try:
-            native_wasm = [repo for repo in selected_wasm if _is_maturin_native(repo)]
-            _build_native_and_wasm(native_wasm, selected_wasm, workers)
+            _build_native_and_wasm(_native_projects(selected_wasm), selected_wasm, workers)
         except subprocess.CalledProcessError as e: raise SystemExit(e.returncode) from None
-    wasm_dists = {}
-    for repo, (_, pkg_dir) in selected_wasm.items():
-        meta = json.loads((pkg_dir/'package.json').read_text())
-        if pkg_dir in packages: packages[pkg_dir] = meta
-        else: wasm_dists[pkg_dir] = meta
+    for pkg_dir in wasm_owner: packages[pkg_dir] = json.loads((pkg_dir/'package.json').read_text())
     artifacts = [('sdist', n, d) for n,d in py]
     artifacts += [('npm', p['name'], d) for d,p in packages.items() if p.get('name') and p.get('version') and not p.get('private')]
-    artifacts += [('npm', p['name'], d) for d,p in wasm_dists.items() if p.get('name') and p.get('version') and not p.get('private')]
-    js_closure = {d: _dependency_dirs(d, js_graph) for d, p in packages.items() if p.get('scripts', {}).get('build')}
+    build_dirs = [d for d in js_graph if packages[d].get('scripts', {}).get('build')]
+    js_closure = {d: _dependency_dirs(d, js_graph) for d in build_dirs}
     for _, d in py:
-        if nested := [j for j in _js_package_specs(d) if j in js_closure]: js_closure[d] = {d}.union(*(js_closure[j] for j in nested))
+        if nested := [j for j in ws.nested.get(d, ()) if j in js_closure]: js_closure[d] = {d}.union(*(js_closure[j] for j in nested))
     lock = root/'pnpm-lock.yaml'
-    def _dir_mtime(d):
-        t = _src_mtime(d) if d.exists() else 0
-        if d in wasm_owner: t = max(t, _src_mtime(wasm_owner[d]))
-        if d in selected_wasm and selected_wasm[d][1].exists(): t = max(t, _src_mtime(selected_wasm[d][1]))
-        return t
     def stale():
-        mtimes = {d: _dir_mtime(d) for d in set(packages) | set(wasm_dists) | {d for _,d in py}}
+        if force: return artifacts
+        dirs = set(packages) | set(selected_wasm) | {d for _,d in py}
+        mtimes = {d: _src_mtime(d) if d.exists() else 0 for d in dirs}
+        for pkg, owner in wasm_owner.items(): mtimes[pkg] = mtimes[owner] = max(mtimes[pkg], mtimes[owner])
         lock_mtime = lock.stat().st_mtime if lock.exists() else 0
         for d in js_closure: mtimes[d] = max(mtimes[d], lock_mtime)
-        return [(kind, n, d) for kind,n,d in artifacts if force or not (cur := existing.get((kind, _pkg_key(n) if kind == 'sdist' else n)))
+        return [(kind, n, d) for kind,n,d in artifacts if not (cur := existing.get((kind, _pkg_key(n) if kind == 'sdist' else n)))
             or max(mtimes[p] for p in js_closure.get(d, {d})) > max(p.stat().st_mtime for p in cur)]
     todo = stale()
-    if todo:
-        build_dirs = [d for d,p in packages.items() if p.get('scripts', {}).get('build')]
-        if build_dirs:
-            _check_vp()
-            try: _build_js(root, workers, dirs=build_dirs if project else None)
-            except subprocess.CalledProcessError as e: raise SystemExit(e.returncode) from None
-            todo = stale()
-    if any(kind == 'npm' for kind, _, _ in todo): _check_vp()
+    if todo and build_dirs:
+        _check_vp()
+        try: _build_js(root, workers, dirs=build_dirs if project else None)
+        except subprocess.CalledProcessError as e: raise SystemExit(e.returncode) from None
+        todo = stale()
+    elif any(kind == 'npm' for kind, _, _ in todo): _check_vp()
 
     def bld(item):
         kind,n,d = item
@@ -799,15 +683,14 @@ def ws_build(
     print(f"{built} built, {len(artifacts)-len(todo)} up to date" + (f", {failed} failed" if failed else ""), file=sys.stderr)
     if failed: raise SystemExit(1)
     print(out_path)
-def _upgrade_stamp(root: Path, name: str = "fastws-upgraded") -> Path:
+
+def _upgrade_stamp(root: Path, name: str) -> Path:
     "Stamp whose mtime records the last dependency upgrade; kept inside .git (never tracked) when the root is a git repo."
     gitdir = root/".git"
     return gitdir/name if gitdir.is_dir() else root/f".{name}"
 
-def _should_upgrade(root: Path, max_age: float = 86400, name: str = "fastws-upgraded") -> bool:
-    "True when this workspace hasn't upgraded dependencies within `max_age` seconds."
-    stamp = _upgrade_stamp(root, name)
-    return not stamp.exists() or time.time() - stamp.stat().st_mtime > max_age
+def _should_upgrade(stamp: Path, days: int) -> bool:
+    return not stamp.exists() or time.time() - stamp.stat().st_mtime > days*86400
 
 def _crate_dirs(root: Path) -> list[Path]:
     "Root dirs containing a Cargo.toml: the crate view of the workspace, independent of uv membership"
@@ -826,28 +709,23 @@ def _registry_requirements_from(manifests) -> set[str]:
         for data in manifests for deps in _cargo_dep_tables(data, every=True)
         for name, spec in deps.items() if isinstance(spec, str) or isinstance(spec, dict) and not {"path", "git", "registry", "workspace"} & spec.keys()}
 
-def _git_dep_tables_from(manifests, crates: dict[str, Path]) -> dict[str, dict[str, Path]]:
-    "Git URL -> {package: local dir} for parsed Cargo manifests' git deps that name a local crate."
-    res = {}
-    for data in manifests:
-        for deps in _cargo_dep_tables(data):
-            for name, spec in deps.items():
-                if not isinstance(spec, dict) or not (url := spec.get("git")): continue
-                pkg = spec.get("package", name)
-                if path := crates.get(pkg): res.setdefault(url, {})[pkg] = path
-    return res
-
-def cargo_desired_patches(all_manifests, crates: dict[str, Path], root_manifests=None) -> dict:
-    "Desired `[patch.*]` tables from parsed manifests and `{crate_name: local_dir}`."
-    required = _registry_requirements_from(all_manifests)
-    desired = {"crates-io": {name: str(d) for name, d in crates.items() if name in required}}
-    for url, entries in _git_dep_tables_from(all_manifests if root_manifests is None else root_manifests, crates).items():
-        desired[url] = {name: str(d) for name, d in entries.items()}
-    return desired
-
 def _entry_changes(current, new):
     "Added and removed keys, in the order supplied."
     return [k for k in new if k not in current], [k for k in current if k not in new]
+
+def _sccache_disk_dir() -> Path: return Path(d).expanduser() if (d := os.environ.get("SCCACHE_DIR")) else xdg_cache_home()/"sccache"
+
+def _render_sccache_config(root: Path, content: str) -> str:
+    "Return local-disk sccache TOML config with `root` in `basedirs` and `[cache.disk]`, removing legacy R2 sections."
+    doc = tomllib.loads(content) if content else {}
+    basedirs = doc.setdefault("basedirs", [])
+    ws_str = str(root.resolve())
+    if ws_str not in basedirs: basedirs.append(ws_str)
+    cache = _toml_table(doc, "cache")
+    cache.pop("multilevel", None)
+    cache.pop("s3", None)
+    if "disk" not in cache: cache["disk"] = dict(dir=str(_sccache_disk_dir()), size=10737418240)
+    return dumps_toml(doc)
 
 def cargo_setup(
     root:str|Path, # Workspace root directory (expands `~`)
@@ -855,126 +733,115 @@ def cargo_setup(
     root_dir:bool=False, # Write `[unstable] root-dir` so Cargo uses a common source root
 )->tuple[list[str], list[str]]: # `(added, removed)` patch crate names
     "Regenerate local Cargo patches and the compile-lock wrapper without pulling or building."
-    root = Path(root).expanduser().resolve()
-    _sync_cargo_wrapper(root)
-    return _sync_cargo_patches(root, root_dir=root_dir)
+    return _CargoConfig(root).sync(root_dir)
 
-def sync_cargo_patches_toml(text: str, desired: dict, root: Path, config_dir: Path = None,
-    root_dir=False) -> tuple[str, list[str], list[str]]:
-    "Update Cargo `config.toml` text with `desired` local patches, preserving foreign entries; return `(updated_text, added, removed)`."
-    root = root.resolve()
-    cfg_dir = (config_dir or root/".cargo").resolve()
-    doc = tomllib.loads(text) if text else {}
-    old = {u: dict(e) for u, e in doc.get("patch", {}).items() if isinstance(e, dict)}
-    if root_dir or 'root-dir' in doc.get('unstable', {}): _toml_table(doc, 'unstable')['root-dir'] = str(root)
-    if "quiet" not in doc.get("term", {}): _toml_table(doc, "term")["quiet"] = True
-    def inside(spec):
-        if not isinstance(spec, dict) or not (p := spec.get("path")): return False
-        p = Path(p).expanduser()
-        return (p if p.is_absolute() else cfg_dir/p).resolve().is_relative_to(root)
-    tables = {}
-    for url, entries in old.items():
-        if foreign := {n: s for n, s in entries.items() if not inside(s)}: tables[url] = foreign
-    for url, entries in desired.items():
-        cur = tables.setdefault(url, {})
-        for name, path in entries.items(): cur.setdefault(name, {"path": path})
-    tables = {u: e for u, e in tables.items() if e}
-    if tables: doc["patch"] = {u: {n: entries[n] for n in sorted(entries)} for u, entries in tables.items()}
-    elif "patch" in doc: del doc["patch"]
-    rendered = dumps_toml(doc)
-    if rendered == text: return rendered, [], []
-    before = {n for entries in old.values() for n in entries}
-    after = {n for entries in tables.values() for n in entries}
-    added, removed = _entry_changes(before, after)
-    return rendered, sorted(added), sorted(removed)
+class _CargoConfig:
+    def __init__(self, root):
+        self.root = Path(root).expanduser().resolve()
+        self.dir = self.root/".cargo"
+        self.script, self.conf = self.dir/"sccache", self.dir/"sccache.toml"
+        self.config = self.dir/"config.toml"
+        self.before = self.config.read_text() if self.config.exists() else ""
+        self.doc = tomllib.loads(self.before)
 
-def _sync_cargo_patches(root: Path, root_dir=False) -> tuple[list[str], list[str]]:
-    """Regenerate workspace Cargo patches, default to quiet output, and return (added, removed).
+    @cached_property
+    def crates(self): return _crate_dirs(self.root)
 
-    Registry dependencies include nested workspace members. Git dependencies come from root manifests only. Keep patches pointing outside `root`, even if a local crate has the same name. An enabled `[unstable] root-dir` follows the actual root; `root_dir` enables it."""
-    root = root.resolve()
-    roots = _read_manifests(_crate_dirs(root))
-    members = (m for d,data in roots.items() for m in _project_dirs(d, "Cargo.toml", data.get("workspace", {}).get("members", [])) if m not in roots)
-    manifests = roots | _read_manifests(members)
-    crates = {pkg["name"]:d for d,data in manifests.items() if "name" in (pkg := data.get("package", {}))}
-    desired = cargo_desired_patches(manifests.values(), crates, roots.values())
-    config = root/".cargo"/"config.toml"
-    before = config.read_text() if config.exists() else ""
-    rendered, added, removed = sync_cargo_patches_toml(before, desired, root, config.parent, root_dir=root_dir)
-    config.parent.mkdir(exist_ok=True)
-    if not write_if_changed(config, rendered): return [], []
-    return added, removed
+    @property
+    def _wrapper(self): return self.doc.get("build", {}).get("rustc-wrapper")
 
-def _sccache_config_path(root: Path) -> Path: return root/".cargo"/"sccache.toml"
+    def sync_wrapper(self, env=None):
+        old = self._wrapper
+        changed = self._set_wrapper(env)
+        if old != self._wrapper: self._save()
+        return changed
 
-def _sccache_disk_dir() -> Path: return Path(d).expanduser() if (d := os.environ.get("SCCACHE_DIR")) else xdg_cache_home()/"sccache"
+    def _save(self):
+        text = dumps_toml(self.doc)
+        if text == self.before: return
+        self.dir.mkdir(exist_ok=True)
+        self.config.write_text(text)
 
-def _render_sccache_config(root: Path, content: str) -> str:
-    "Return local-disk sccache TOML config with `root` in `basedirs` and `[cache.disk]`, removing legacy R2 sections."
-    doc = tomllib.loads(content) if content else {}
-    basedirs = list(doc.get("basedirs", []))
-    ws_str = str(root.resolve())
-    if ws_str not in basedirs: basedirs.append(ws_str)
-    doc["basedirs"] = basedirs
-    cache = _toml_table(doc, "cache")
-    cache.pop("multilevel", None)
-    cache.pop("s3", None)
-    if "disk" not in cache:
-        dk = _toml_table(doc, "cache", "disk")
-        dk["dir"], dk["size"] = str(_sccache_disk_dir()), 10737418240
-    return dumps_toml(doc)
+    def sync(self, root_dir=False):
+        self._set_wrapper(None)
+        if root_dir or 'root-dir' in self.doc.get('unstable', {}): _toml_table(self.doc, 'unstable')['root-dir'] = str(self.root)
+        _toml_table(self.doc, 'term').setdefault('quiet', True)
+        changes = self._patches()
+        self._save()
+        return changes
 
-def _sync_sccache_config(root: Path, sccache: str = None, env: dict = None) -> bool:
-    "Configure workspace-local disk sccache (`basedirs` and `[cache.disk]`), restarting sccache if the config changed."
-    cfg_path = _sccache_config_path(root)
-    original = cfg_path.read_text() if cfg_path.exists() else ""
-    new = _render_sccache_config(root, original)
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    if not write_if_changed(cfg_path, new): return False
-    if sccache:
-        subprocess.run([sccache, "--stop-server"], env=(os.environ if env is None else env) | {"SCCACHE_CONF": str(cfg_path)},
+    def _local(self, spec):
+        return isinstance(spec, dict) and (p := spec.get("path")) and (self.dir/Path(p).expanduser()).resolve().is_relative_to(self.root)
+
+    def _desired_patches(self):
+        "Include nested member requirements for crates.io, but only root manifests for git dependencies."
+        roots = _read_manifests(self.crates)
+        members = (m for d,data in roots.items() for m in _project_dirs(d, "Cargo.toml", data.get("workspace", {}).get("members", [])) if m not in roots)
+        manifests = roots | _read_manifests(members)
+        crates = {pkg["name"]:d for d,data in manifests.items() if "name" in (pkg := data.get("package", {}))}
+        for name in _registry_requirements_from(manifests.values()):
+            if path := crates.get(name): yield "crates-io", name, path
+        for data in roots.values():
+            for deps in _cargo_dep_tables(data):
+                for name, spec in deps.items():
+                    if not isinstance(spec, dict) or not (url := spec.get("git")): continue
+                    pkg = spec.get("package", name)
+                    if path := crates.get(pkg): yield url, pkg, path
+
+    def _patches(self):
+        "Keep patches outside the workspace, even if a local crate has the same name."
+        old = {u:e for u,e in self.doc.get("patch", {}).items() if isinstance(e, dict)}
+        tables = {}
+        for url, entries in old.items():
+            if foreign := {n:s for n,s in entries.items() if not self._local(s)}: tables[url] = foreign
+        for url, name, path in self._desired_patches():
+            tables.setdefault(url, {}).setdefault(name, {"path": str(path)})
+        tables = {u:dict(sorted(e.items())) for u,e in tables.items()}
+        if tables: self.doc["patch"] = tables
+        else: self.doc.pop("patch", None)
+        before = {n for entries in old.values() for n in entries}
+        after = {n for entries in tables.values() for n in entries}
+        return sorted(after-before), sorted(before-after)
+
+    def _sync_cache(self, sccache, env):
+        original = self.conf.read_text() if self.conf.exists() else ""
+        new = _render_sccache_config(self.root, original)
+        if original == new: return False
+        self.conf.write_text(new)
+        subprocess.run([sccache, "--stop-server"], env=(os.environ if env is None else env) | {"SCCACHE_CONF": str(self.conf)},
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if (wrap := root/".cargo/sccache").exists(): wrap.touch()  # invalidate Cargo's cached .rustc_info.json
-    return True
+        if self.script.exists(): self.script.touch()  # invalidate Cargo's cached .rustc_info.json
+        return True
 
-def _sync_cargo_wrapper(root: Path, env: dict = None) -> bool:
-    "Configure Cargo's `rustc-wrapper` for local-disk `sccache` (with workspace `SCCACHE_CONF` and optional Linux `flock` timing lock)."
-    config, script = root/".cargo"/"config.toml", root/".cargo"/"sccache"
-    legacy = root/".cargo"/"rustc-wrapper", root/".cargo"/"rustc-lock"
-    doc = tomllib.loads(config.read_text()) if config.exists() else {}
-    current = doc.get("build", {}).get("rustc-wrapper")
-    path_env = (env or os.environ).get("PATH")
-    if not (sccache := shutil.which("sccache", path=path_env)):
-        print("⚠️  sccache not found; Rust builds won't use compiler caching. Run ws-setup to install it.")
-    managed = bool(current) and (current in {str(p) for p in (script, *legacy)} or Path(current).name.lower() in ("sccache", "sccache.exe"))
-    if current and not managed: return False
-    for p in legacy: p.unlink(missing_ok=True)
-    if not sccache:
-        if managed:
-            del doc["build"]["rustc-wrapper"]
-            write_if_changed(config, dumps_toml(doc))
-        return False
-    changed = _sync_sccache_config(root, sccache=sccache, env=env)
-    conf = _sccache_config_path(root)
-    use_lock = bool(_fastws_cfg(root).get("timing-lock")) and bool(shutil.which("flock", path=path_env))
-    if os.name == "nt":
-        wrapper = sccache
-        if script.exists(): script.unlink()
-    else:
-        lines = ["#!/bin/sh", f"export SCCACHE_CONF={shlex.quote(str(conf))}"]
-        if use_lock:
-            lines += ["flock -s /tmp/aai-ws-timing.gate true", f'exec flock -s /tmp/aai-ws-timing.lock {shlex.quote(sccache)} "$@"']
-        else: lines.append(f'exec {shlex.quote(sccache)} "$@"')
-        script.parent.mkdir(exist_ok=True)
-        if write_if_changed(script, "\n".join(lines) + "\n"):
-            script.chmod(0o755)
-            changed = True
-        wrapper = str(script)
-    if current != wrapper:
-        _toml_table(doc, "build")["rustc-wrapper"] = wrapper
-        config.parent.mkdir(exist_ok=True)
-        if write_if_changed(config, dumps_toml(doc)): changed = True
-    return changed
+    def _set_wrapper(self, env):
+        "Configure Cargo's rustc-wrapper without touching patches."
+        current = self._wrapper
+        legacy = self.dir/"rustc-wrapper", self.dir/"rustc-lock"
+        path_env = (env or os.environ).get("PATH")
+        if not (sccache := shutil.which("sccache", path=path_env)):
+            print("⚠️  sccache not found; Rust builds won't use compiler caching. Run ws-setup to install it.")
+        if current and current not in {str(p) for p in (self.script, *legacy)} and Path(current).name.lower() not in ("sccache", "sccache.exe"): return False
+        for p in legacy: p.unlink(missing_ok=True)
+        if not sccache:
+            if current: del self.doc["build"]["rustc-wrapper"]
+            return False
+        self.dir.mkdir(parents=True, exist_ok=True)
+        changed = self._sync_cache(sccache, env)
+        if os.name == "nt":
+            self.script.unlink(missing_ok=True)
+            wrapper = sccache
+        else:
+            lines = ["#!/bin/sh", f"export SCCACHE_CONF={shlex.quote(str(self.conf))}"]
+            if _fastws_cfg(self.root).get("timing-lock") and shutil.which("flock", path=path_env):
+                lines += ["flock -s /tmp/aai-ws-timing.gate true", f'exec flock -s /tmp/aai-ws-timing.lock {shlex.quote(sccache)} "$@"']
+            else: lines.append(f'exec {shlex.quote(sccache)} "$@"')
+            if write_if_changed(self.script, "\n".join(lines) + "\n"):
+                self.script.chmod(0o755)
+                changed = True
+            wrapper = str(self.script)
+        if current == wrapper: return changed
+        _toml_table(self.doc, "build")["rustc-wrapper"] = wrapper
+        return True
 
 def _cargo_dep_tables(data, every=False):
     "A manifest's dependency and build-dependency tables, top-level and per target; with `every`, its dev-dependency tables and `[workspace.dependencies]` too"
@@ -985,18 +852,15 @@ def _cargo_dep_tables(data, every=False):
     if every: yield data.get("workspace", {}).get("dependencies", {})
 
 def _rustup_update(root: Path):
-    "Update the stable Rust toolchain when the workspace has crates, rustup is installed, and no root toolchain pin exists."
-    if not _crate_dirs(root) or not (rustup := shutil.which("rustup")): return
+    "Update the stable Rust toolchain when rustup is installed, and no root toolchain pin exists."
+    if not (rustup := shutil.which("rustup")): return
     if any((root/f).exists() for f in ("rust-toolchain.toml", "rust-toolchain")): return
     res = subprocess.run([rustup, "update", "stable"], capture_output=True, text=True)
     if res.returncode: print(f"⚠️  rustup update stable failed\n{((res.stdout or '') + (res.stderr or '')).strip()}")
     elif out := (res.stdout or "").strip(): print(out)
 
-def _cargo_update(root: Path, workers: int = 16):
+def _cargo_update(crates, workers: int):
     "Float each member crate's Cargo.lock to latest matching versions, in parallel; prints what moved."
-    crates = _crate_dirs(root)
-    if not crates: return
-
     def upd(d):
         res = subprocess.run(["cargo", "update"], cwd=d, capture_output=True, text=True)
         return d.name, res.returncode, (res.stdout or "") + (res.stderr or "")
@@ -1023,38 +887,20 @@ def _merge_shared(data: dict, shared: dict) -> dict:
 
 def _rel_ws_path(root: Path, d: Path) -> str: return Path(os.path.relpath(d.resolve(), root.resolve())).as_posix()
 
-def _maturin_cfg(d: Path) -> dict:
-    p = d/'pyproject.toml'
-    return p.read_toml().get('tool', {}).get('maturin', {}) if p.exists() else {}
+def _native_projects(dirs):
+    return [p for p in map(CargoProject, dirs) if p.is_native]
 
-def _is_maturin_native(d: Path) -> bool:
-    cfg = _maturin_cfg(d)
-    return 'python-source' in cfg or cfg.get('bindings') == 'bin'
-
-def _is_bin_with_js(d: Path) -> bool: return (d/'package.json').is_file() and _maturin_cfg(d).get('bindings') == 'bin'
-
-def _repo_roots(root: Path, repos_file="repos.txt") -> list[Path]:
-    "Candidate top-level workspace directories plus registered external checkouts."
-    exclude = _fastws_cfg(root).get("exclude", [])
-    dirs = _project_dirs(root, exclude=exclude)
-    dirs += [d for _,d,_ in _load_repo_entries(_resolve_path(root, repos_file), root) if d.is_dir() and not _is_excluded(root, d, exclude)]
-    return list(dict.fromkeys(d.resolve() for d in dirs if not d.name.startswith((".", "_")) and d.name != "node_modules"))
-
-def _wasm_package_spec(d: Path) -> tuple[str, Path] | None:
+def _wasm_package_spec(d: Path, cfg) -> tuple[str, Path] | None:
     "Static `(npm_name, output_dir)` from `[tool.fastws].wasm-package`, or None."
-    spec = _fastws_cfg(d).get("wasm-package")
+    spec = cfg.get("wasm-package")
     if spec is None: return None
     if not isinstance(spec, dict) or not isinstance(spec.get("name"), str) or not spec["name"] or not isinstance(spec.get("path"), str) or not spec["path"]:
         raise SystemExit(f"{d/'pyproject.toml'}: `[tool.fastws].wasm-package` requires non-empty `name` and `path` strings.")
     return spec["name"], (d/spec["path"]).resolve()
 
-def _wasm_packages(root: Path, repos_file="repos.txt") -> dict:
-    "`{repo_dir: (npm_name, pkg_dir)}` for repos declaring `[tool.fastws].wasm-package`."
-    return {d: spec for d in _repo_roots(root, repos_file) if (spec := _wasm_package_spec(d))}
-
-def _js_package_specs(d: Path) -> list[Path]:
+def _js_package_specs(d: Path, cfg) -> list[Path]:
     "Explicit nested JS package dirs from `[tool.fastws].js-packages`."
-    specs = _fastws_cfg(d).get("js-packages", [])
+    specs = cfg.get("js-packages", [])
     if not isinstance(specs, list) or not all(isinstance(s, str) and s for s in specs):
         raise SystemExit(f"{d/'pyproject.toml'}: `[tool.fastws].js-packages` must be a list of package paths.")
     return [(d/s).resolve() for s in specs if (d/s/"package.json").is_file()]
@@ -1066,29 +912,42 @@ def _pnpm_patterns(root: Path) -> list[str]:
         if path.exists() and isinstance(pkgs := _yaml_load(path).get("packages"), list): declared = pkgs
     return declared
 
-def _js_dirs(root: Path, repos_file="repos.txt") -> list[Path]:
-    "Find root, nested `[tool.fastws].js-packages`, generated `[tool.fastws].wasm-package` and registered external JS packages."
+def _discover(root: Path, entries):
+    "Python uses listed checkouts. JS and WASM also include unlisted directories under the workspace root."
     exclude = _fastws_cfg(root).get("exclude", [])
+    listed = {d.resolve():extras for _,d,extras in entries if not _is_excluded(root, d, exclude)}
+    python = {d:_pyproject(d) for d in listed}
+    projects = [(name, d, extras) for d,extras in listed.items() if (name := _project_name(python[d]))]
+
     def ok(d):
         return (not d.name.startswith((".", "_")) and d.name != "node_modules"
             and not any(_matches_ws(_rel_ws_path(root, d), e) for e in exclude))
-    roots = _project_dirs(root, "package.json", ["*", *_pnpm_patterns(root)])
-    repo_roots = _repo_roots(root, repos_file)
-    roots += [d for d in repo_roots if (d/"package.json").is_file()]
-    res = []
+
+    local = _project_dirs(root, exclude=exclude)
+    repos = dict.fromkeys(d.resolve() for d in [*local, *listed] if d.is_dir() and ok(d))
+    roots = [d for d in local if (d/"package.json").is_file()]
+    roots += _project_dirs(root, "package.json", _pnpm_patterns(root))
+    roots += [d for d in listed if (d/"package.json").is_file()]
+    npm, members = {}, []
     for d in dict.fromkeys(roots):
         if not ok(d): continue
         data = json.loads((d/"package.json").read_text())
-        res += [d] + _project_dirs(d, "package.json", _workspace_patterns(data, d/"package.json"))
-    superseded_wasm = set()
-    for d in repo_roots:
-        if not ok(d) or not (d/"pyproject.toml").is_file(): continue
-        res += _js_package_specs(d)
-        if spec := _wasm_package_spec(d):
-            root_name = json.loads((d/"package.json").read_text()).get("name") if (d/"package.json").is_file() else None
-            if root_name == spec[0]: superseded_wasm.add(spec[1])
-            else: res.append(spec[1])
-    return list(dict.fromkeys(d.resolve() for d in res if ok(d) and d.resolve() not in superseded_wasm))
+        npm[d.resolve()] = data
+        members += [d] + _project_dirs(d, "package.json", _workspace_patterns(data, d/"package.json"))
+
+    wasm, nested, superseded = {}, {}, set()
+    for d in repos:
+        cfg = _fastws_cfg(d, python.get(d))
+        if spec := _wasm_package_spec(d, cfg): wasm[d] = spec
+        if not (d/"pyproject.toml").is_file(): continue
+        if paths := _js_package_specs(d, cfg):
+            nested[d] = paths
+            members += paths
+        if spec:
+            if npm.get(d, {}).get("name") == spec[0]: superseded.add(spec[1])
+            else: members.append(spec[1])
+    js = list(dict.fromkeys(d.resolve() for d in members if ok(d) and d.resolve() not in superseded))
+    return AttrDict(projects=projects, js=js, wasm=wasm, nested=nested, npm=npm, python=python)
 
 _VP_AGE_EXCLUDES = (
     ("vite-plus", ("vite-plus", "@voidzero-dev/vite-plus-*")),
@@ -1110,15 +969,13 @@ def merge_pnpm_workspace(data: dict, member_rels: list[str], root: Path, shared:
     shared_ov = shared.get("overrides") if isinstance(shared.get("overrides"), dict) else {}
     if toolchain:
         ov = dict(data.get("overrides") or {})
-        if core_v := toolchain.get("vite-plus-core"):
-            ov.pop("vite", None)
-            if "vite" not in shared_ov: ov["vite@*"] = f"npm:@voidzero-dev/vite-plus-core@{core_v}"
-            else: ov.pop("vite@*", None)
-        if vitest_v := toolchain.get("vitest"):
-            ov.pop("vitest", None)
-            if "vitest" not in shared_ov: ov["vitest@*"] = vitest_v
-            else: ov.pop("vitest@*", None)
-        if ov: data["overrides"] = ov
+        for name,key in (("vite","vite-plus-core"), ("vitest","vitest")):
+            if not (version := toolchain.get(key)): continue
+            ov.pop(name, None)
+            wildcard = f"{name}@*"
+            if name in shared_ov: ov.pop(wildcard, None)
+            else: ov[wildcard] = f"npm:@voidzero-dev/vite-plus-core@{version}" if name=="vite" else version
+        if ov or "overrides" in data: data["overrides"] = ov
     if shared: _merge_shared(data, shared)
     if toolchain and data.get("minimumReleaseAge"):
         ex = [p for k, pats in _VP_AGE_EXCLUDES if toolchain.get(k) for p in pats]
@@ -1160,37 +1017,32 @@ def _sync_ws_package_json(root: Path, toolchain: dict[str, str] = None) -> bool:
     path.write_text(json.dumps(updated, indent=2) + "\n")
     return True
 
-def _js_graph(members: list[Path], wasm_pkgs: dict = None):
+def _js_graph(ws):
     "Package manifests and local build dependencies, keyed by package directory."
-    wasm_by_dir = {pkg_dir: name for name, pkg_dir in (wasm_pkgs or {}).values()}
+    wasm_by_dir = {pkg_dir: name for name, pkg_dir in ws.wasm.values()}
     packages = {}
-    for d in members:
-        if (d/"package.json").is_file(): packages[d] = json.loads((d/"package.json").read_text())
+    for d in ws.js:
+        if d in ws.npm: packages[d] = ws.npm[d]
+        elif (d/"package.json").is_file(): packages[d] = json.loads((d/"package.json").read_text())
         elif d in wasm_by_dir: packages[d] = {"name": wasm_by_dir[d]}
     names = {data["name"]: d for d,data in packages.items() if data.get("name")}
     graph = {d: {names[n] for key in ("dependencies", "devDependencies", "optionalDependencies")
         for n in data.get(key, {}) if n in names} for d,data in packages.items()}
     return packages, graph
 
-def _check_rustup(wasm: bool = False):
-    "Require rustup's compiler proxies, and optionally the `wasm32-unknown-unknown` target."
+def _check_wasm_toolchain():
+    "Require rustup's compiler proxies and the `wasm32-unknown-unknown` target."
     if not (rustup := shutil.which("rustup")):
         raise SystemExit("Rust-backed WebAssembly builds require rustup. Run ws-setup to install it.")
-    for tool in "rustc","cargo":
-        path = shutil.which(tool)
-        if path and os.path.samefile(path, rustup): continue
+    for tool, path in _unmanaged(rustup, ("rustc", "cargo")):
         raise SystemExit(f"""Rust-backed WebAssembly builds require rustup-managed Rust, but {tool} resolves to {path or 'nothing'}. Put rustup's bin directory first on PATH after Homebrew or other toolchain setup in your shell profile (normally: export PATH="$HOME/.cargo/bin:$PATH"; use $CARGO_HOME/bin when customized). Homebrew Rust can remain installed. Open a new shell and rerun ws-sync.""")
-    if wasm:
-        installed = subprocess.run([rustup, "target", "list", "--installed"], capture_output=True, text=True, check=True).stdout.splitlines()
-        if "wasm32-unknown-unknown" not in installed:
-            raise SystemExit("WebAssembly builds require the wasm32-unknown-unknown Rust target. Run ws-setup to install it.")
+    if not _wasm_installed(rustup):
+        raise SystemExit("WebAssembly builds require the wasm32-unknown-unknown Rust target. Run ws-setup to install it.")
 
 def _check_vp():
     "Require Vite+ (`vp`) and its managed `node` and `pnpm` shims on PATH."
     if not (vp := shutil.which("vp")): raise SystemExit("JavaScript workspaces require Vite+ (vp). Run ws-setup to install it.")
-    for tool in "node", "pnpm":
-        path = shutil.which(tool)
-        if path and os.path.samefile(path, vp): continue
+    for tool, path in _unmanaged(vp, ("node", "pnpm")):
         raise SystemExit(f"JavaScript workspaces require Vite+-managed {tool}, but {tool} resolves to {path or 'nothing'}. Run ws-setup to enable Vite+ managed shims, and put Vite+'s bin directory first on PATH (normally via `~/.config/vite-plus/env`), then open a new shell and rerun ws-sync.")
 
 def _vp_toolchain() -> dict[str, str]:
@@ -1205,25 +1057,22 @@ def _sync_cargo_env(repo: Path) -> dict[str, str] | None:
     g = Git(repo)
     return {"CARGO_INCREMENTAL": "0"} if g.exists and g.status("--porcelain") == "" else None
 
-def _build_wasm(repo: Path, env: dict = None):
+def _build_wasm(repo: Path, env: dict|None):
     "Run `cargo wasm` in `repo` through the workspace's configured Cargo, isolated under `<target>/wasm`."
-    from .cargo import _cargo_command
     cmd, cmd_env = _cargo_command("wasm", env=env, root=repo)
     base = cmd_env.get("CARGO_TARGET_DIR")
     target = (repo.resolve() / Path(base).expanduser() if base else repo.resolve() / "target") / "wasm"
     cmd_env["CARGO_TARGET_DIR"] = str(target)
     subprocess.run(cmd, cwd=repo, env=cmd_env, check=True)
 
-def _build_native_and_wasm(native: list[Path], wasm_pkgs, workers: int, *, env_fn=None):
+def _build_native_and_wasm(native: list[CargoProject], wasm_pkgs, workers: int, *, env_fn=None):
     "Build native Rust/Python projects and wasm packages concurrently, then run post-develop hooks and refresh wasm assets."
-    from .cargo import develop, post_develop
-    wasm_list = list(wasm_pkgs)
-    if not native and not wasm_list: return
-    envs = {d: env_fn(d) for d in dict.fromkeys([*wasm_list, *native])} if env_fn else {}
-    jobs = [partial(_build_wasm, d, env=envs.get(d)) for d in wasm_list] + [partial(develop, d, env=envs.get(d), post=False) for d in native]
+    if not native and not wasm_pkgs: return
+    envs = {d: env_fn(d) for d in wasm_pkgs.keys() | {p.root for p in native}} if env_fn else {}
+    jobs = [partial(_build_wasm, d, env=envs.get(d)) for d in wasm_pkgs]
+    jobs.extend(partial(p.develop, env=envs.get(p.root), post=False) for p in native)
     with ThreadPoolExecutor(max_workers=workers) as ex: list(ex.map(lambda fn: fn(), jobs))
-    wasm_set = set(wasm_list)
-    refresh = [d for d in native if post_develop(d, env=envs.get(d)) and d in wasm_set]
+    refresh = [p.root for p in native if p.post_develop(env=envs.get(p.root)) and p.root in wasm_pkgs]
     if refresh:
         with ThreadPoolExecutor(max_workers=workers) as ex: list(ex.map(lambda d: _build_wasm(d, env=envs.get(d)), refresh))
 
@@ -1265,45 +1114,43 @@ async def ws_sync(
         await _pull_workspace(root)
         entries = _load_repo_entries(repos_path, root)
         await _clone_repos(entries, workers)
-        merged = await _pull_changed([d for _,d,_ in entries], workers=workers)
+        dirs = _checkout_dirs(entries)
+        merged = await _pull_changed(dirs, workers=workers)
         try:
-            projects = _workspace_projects(root, entries)
-            added_p, removed_p = cargo_setup(root)
+            ws = _discover(root, entries)
+            projects = ws.projects
+            cargo = _CargoConfig(root)
+            added_p, removed_p = cargo.sync()
             if added_p: print(f"Cargo patches added: {', '.join(added_p)}")
             if removed_p: print(f"Cargo patches removed: {', '.join(removed_p)}")
 
-            wasm_pkgs = _wasm_packages(root, repos_file)
-            js_members = _js_dirs(root, repos_file)
-            if wasm_pkgs: _check_rustup(wasm=True)
-            if js_members: _check_vp()
-            if js_members or any((root/f).exists() for f in ("pnpm-workspace.yaml", "pnpm-workspace.shared.yaml", "package.json.shared")):
-                tc = _vp_toolchain() if js_members else {}
-                added_j, removed_j = _sync_ws_pnpm_workspace(root, js_members, toolchain=tc)
+            if ws.wasm: _check_wasm_toolchain()
+            if ws.js: _check_vp()
+            if ws.js or any((root/f).exists() for f in ("pnpm-workspace.yaml", "pnpm-workspace.shared.yaml", "package.json.shared")):
+                tc = _vp_toolchain() if ws.js else {}
+                added_j, removed_j = _sync_ws_pnpm_workspace(root, ws.js, toolchain=tc)
                 _sync_ws_package_json(root, toolchain=tc)
                 if added_j: print(f"JS workspace packages added: {', '.join(added_j)}")
                 if removed_j: print(f"JS workspace packages removed: {', '.join(removed_j)}")
 
-            up = upgrade or _should_upgrade(root)
-            cargo_up = upgrade or _should_upgrade(root, max_age=7*86400, name="fastws-cargo-upgraded")
-            if cargo_up:
+            py_stamp, cargo_stamp = _upgrade_stamp(root, "fastws-upgraded"), _upgrade_stamp(root, "fastws-cargo-upgraded")
+            up, cargo_up = upgrade or _should_upgrade(py_stamp, 1), upgrade or _should_upgrade(cargo_stamp, 7)
+            if cargo_up and cargo.crates:
                 _rustup_update(root)
-                _cargo_update(root, workers=workers)
-            native = [d for _,d,_ in projects if _is_maturin_native(d)]
-            venv = _active_venv(root, required=bool(projects))
-            if projects:
-                cmd, requirements = _install_cmd(root, venv, projects, upgrade=up)
-                subprocess.run(cmd, input=requirements, text=True, check=True, cwd=root)
-            if venv: _write_pytest_pth(venv)
-            from .cargo import develop
-            post_js = [d for d in native if _is_bin_with_js(d)]
-            pre_js = [d for d in native if d not in post_js]
-            _build_native_and_wasm(pre_js, wasm_pkgs, build_workers, env_fn=_sync_cargo_env)
-            if up: _upgrade_stamp(root).touch()
-            if cargo_up: _upgrade_stamp(root, "fastws-cargo-upgraded").touch()
-            if js_members: _sync_js(root, build_workers)
+                _cargo_update(cargo.crates, workers)
+            native = _native_projects(d for _,d,_ in projects)
+            venv = Venv.active(root, required=bool(projects))
+            if projects: venv.install(root, projects, upgrade=up)
+            if venv: venv.write_pytest_pth()
+            post_js, pre_js = partition(native, lambda p: p.bin_only and (p.root/'package.json').is_file())
+            _build_native_and_wasm(pre_js, ws.wasm, build_workers, env_fn=_sync_cargo_env)
+            if up: py_stamp.touch()
+            if cargo_up: cargo_stamp.touch()
+            if ws.js: _sync_js(root, build_workers)
             if post_js:
-                with ThreadPoolExecutor(max_workers=build_workers) as ex: list(ex.map(lambda d: develop(d, env=_sync_cargo_env(d)), post_js))
+                with ThreadPoolExecutor(max_workers=build_workers) as ex: list(ex.map(lambda p: p.develop(env=_sync_cargo_env(p.root)), post_js))
         finally: _warn_merged(merged)
+        if (idx := _code_index(root, optional=True)) is not None: idx.update(dirs)
 
 @call_parse
 async def ws_add(
@@ -1392,8 +1239,8 @@ def ws_remove(
         if d.exists() and (issues := _repo_safety_issues(d)):
             raise SystemExit("Refusing to remove:\n" + "\n".join(f"  - {i}" for i in issues))
         targets[d] = repo
-    venv = _active_venv(root, required=False)
-    pkg_names = [name for d in targets if venv and (name := _project_name(d)) and _editable_owned_by(venv, name, d)]
+    venv = Venv.active(root, required=False)
+    pkg_names = venv.owned_editables([(name,d) for d in targets if (name := _project_name(_pyproject(d)))]) if venv else []
     keys = {_repo_key(r) for r in targets.values()}
     for path in (repos_path, local_path): _remove_from_repos_file(path, keys)
     for d in targets:
@@ -1401,4 +1248,4 @@ def ws_remove(
             try: ans = input(f"Remove directory {d}? [y/N] ")
             except EOFError: ans = ""
             if ans.strip().lower() in ("y", "yes"): shutil.rmtree(d)
-    if pkg_names: _uninstall_packages(venv, pkg_names)
+    if pkg_names: venv.uninstall(pkg_names)
