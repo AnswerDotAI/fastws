@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.0.50
+
+### New Features
+
+- Use one Project per workspace checkout ([#82](https://github.com/AnswerDotAI/fastws/pull/82)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.49
 
 ### New Features
