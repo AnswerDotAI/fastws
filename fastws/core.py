@@ -6,7 +6,7 @@ Each command is exposed both as a `ws-*` or `cargo-*` CLI entry point and as a P
 # - title: Workspace commands
 
 __all__ = ["ws_setup", "ws_clone", "ws_pull", "ws_index", "ws_status", "ws_branches", "ws_build", "ws_sync", "ws_add", "ws_remove",
-           "cargo_develop", "cargo_stage", "cargo_setup"]
+           "cargo_develop", "cargo_stage", "cargo_setup", "Project"]
 
 import asyncio, fnmatch, json, os, re, shlex, shutil, subprocess, sys, tarfile, time
 from pathlib import Path
@@ -24,7 +24,7 @@ from fastgit import Git
 from ghapi.core import EMPTY_TREE_SHA, dep_key
 from packaging.utils import canonicalize_name
 import tomllib, yaml
-from .cargo import CargoProject, ConfigError, _cargo_command
+from .cargo import Project, ConfigError, _cargo_command
 from .venv import Venv
 
 def _is_repo_line(line):
@@ -118,15 +118,13 @@ def _normalize_repo(repo: str) -> str:
     if re.fullmatch(r"[^/\s]+/[^/\s]+", repo): return repo
     raise SystemExit(f"Invalid repo: {repo}. Expected owner/repo or GitHub URL")
 
-def _fastws_cfg(root: Path, pyproject=None) -> dict:
+def _fastws_cfg(root: Path, project=None) -> dict:
     "Workspace `fastws.toml` (top-level keys) or `[tool.fastws]` from `pyproject.toml` (empty when absent)."
     cfg = root/"fastws.toml"
     if cfg.exists():
         data = cfg.read_toml()
         return data.get("tool", {}).get("fastws", data)
-    pyproj = root/"pyproject.toml"
-    if pyproject is None: pyproject = pyproj.read_toml() if pyproj.exists() else {}
-    return pyproject.get("tool", {}).get("fastws", {})
+    return (project or Project(root)).fastws
 
 def _matches_ws(name: str, pattern: str) -> bool:
     pattern = pattern.strip()
@@ -157,18 +155,9 @@ def _remove_from_repos_file(path: Path, keys: set[str]):
     kept = [l for l in lines if not _is_repo_line(l) or _repo_key(_parse_repo_line(l)[0]) not in keys]
     if len(kept) != len(lines): path.write_text(''.join(kept), newline='')
 
-def _pyproject(d: Path) -> dict|None:
-    path = d/'pyproject.toml'
-    if not path.is_file(): return None
-    try: return path.read_toml()
-    except tomllib.TOMLDecodeError:
-        print(f"Skipping invalid TOML: {path}")
-
-def _project_name(data) -> str|None:
-    "Python project at the checkout root, skipping templates."
-    if data is None: return
-    name = data.get("project", {}).get("name")
-    if isinstance(name, str) and name and '{' not in name and '}' not in name: return name
+def _project(d: Path, extras=()) -> Project|None:
+    try: return Project(d, extras)
+    except tomllib.TOMLDecodeError: print(f"Skipping invalid TOML: {d/'pyproject.toml'}")
 
 def _is_excluded(root: Path, d: Path, exclude) -> bool:
     if not exclude: return False
@@ -552,21 +541,20 @@ def _dependency_dirs(start: Path, graph: dict) -> set[Path]:
 
 def _build_selection(ws, project: str|None):
     "Python projects, JS metadata and JS dependency graph for the selected mixed-language closure."
-    py = [(name, d) for name, d, _ in ws.projects]
+    py = ws.projects
     packages, js_graph = _js_graph(ws)
     if project is None: return py, packages, js_graph
     graph = {d: set(deps) for d,deps in js_graph.items()}
-    names = {_pkg_key(n): d for n,d in py}
-    for name, d in py:
-        data = ws.python[d]
-        deps = data.get('project', {}).get('dependencies', []) + data.get('build-system', {}).get('requires', [])
-        graph.setdefault(d, set()).update(names[key] for dep in deps if (key := _pkg_key(dep_key(dep))) in names)
-        graph[d].update(j for j in ws.nested.get(d, ()) if j in packages)
-    matches = {d for n,d in py if _pkg_key(n) == _pkg_key(project)} | {d for d,p in packages.items() if p.get('name') == project}
+    names = {_pkg_key(p.name): p.root for p in py}
+    for p in py:
+        deps = graph.setdefault(p.root, set())
+        deps.update(names[key] for dep in p.dependencies if (key := _pkg_key(dep_key(dep))) in names)
+        deps.update(j for j in ws.nested.get(p.root, ()) if j in packages)
+    matches = {p.root for p in py if _pkg_key(p.name) == _pkg_key(project)} | {d for d,p in packages.items() if p.get('name') == project}
     if not matches: raise SystemExit(f'No workspace project named {project}')
     if len(matches) > 1: raise SystemExit(f'Ambiguous workspace project {project}: {", ".join(map(str, sorted(matches)))}')
     dirs = _dependency_dirs(matches.pop(), graph)
-    return [(n,d) for n,d in py if d in dirs], {d: p for d,p in packages.items() if d in dirs}, {d: deps for d,deps in js_graph.items() if d in dirs}
+    return [p for p in py if p.root in dirs], {d: p for d,p in packages.items() if d in dirs}, {d: deps for d,deps in js_graph.items() if d in dirs}
 
 @contextmanager
 def _cli_errors():
@@ -587,7 +575,7 @@ def cargo_develop(
     local: bool = False, # Install extension in-tree without modifying the active venv
 ):
     r"Build and install a mixed Rust/Python project's extension and opted-in binaries."
-    with _cli_errors(): CargoProject(Path(path).resolve()).develop(profile=profile, local=local)
+    with _cli_errors(): Project(path).develop(profile=profile, local=local)
 
 @call_parse(pos=['command'])
 def cargo_stage(
@@ -603,7 +591,7 @@ def cargo_stage(
 ):
     r"Stage Python-free native binaries for maturin wheel builds."
     with _cli_errors():
-        for dest in CargoProject(Path(path).resolve()).stage_binaries(profile or None, target or None, features,
+        for dest in Project(path).stage_binaries(profile or None, target or None, features,
             all_features, no_default_features, zig=zig, manylinux=manylinux or None): print(f'Staged {dest}')
 
 @call_parse
@@ -621,9 +609,9 @@ def ws_build(
     out_path.mkdir(parents=True, exist_ok=True)
     ws = _discover(root, entries)
     py, packages, js_graph = _build_selection(ws, project)
-    selected_wasm = {repo: (name, pkg_dir) for repo, (name, pkg_dir) in ws.wasm.items()
-        if pkg_dir in packages or (repo in packages and packages[repo].get('name') == name)}
-    wasm_owner = {pkg_dir: repo for repo, (_, pkg_dir) in selected_wasm.items()}
+    selected_wasm = {p: (name, pkg_dir) for p, (name, pkg_dir) in ws.wasm.items()
+        if pkg_dir in packages or (p.root in packages and packages[p.root].get('name') == name)}
+    wasm_owner = {pkg_dir: p.root for p, (_, pkg_dir) in selected_wasm.items()}
     existing = {('sdist', n): paths for n,paths in _sdists_by_pkg(out_path).items()}
     existing.update({('npm', n): paths for n,paths in _npm_dists_by_pkg(out_path).items()})
     if selected_wasm:
@@ -632,16 +620,17 @@ def ws_build(
             _build_native_and_wasm(_native_projects(selected_wasm), selected_wasm, workers)
         except subprocess.CalledProcessError as e: raise SystemExit(e.returncode) from None
     for pkg_dir in wasm_owner: packages[pkg_dir] = json.loads((pkg_dir/'package.json').read_text())
-    artifacts = [('sdist', n, d) for n,d in py]
+    artifacts = [('sdist', p.name, p.root) for p in py]
     artifacts += [('npm', p['name'], d) for d,p in packages.items() if p.get('name') and p.get('version') and not p.get('private')]
     build_dirs = [d for d in js_graph if packages[d].get('scripts', {}).get('build')]
     js_closure = {d: _dependency_dirs(d, js_graph) for d in build_dirs}
-    for _, d in py:
+    py_dirs = {p.root for p in py}
+    for d in py_dirs:
         if nested := [j for j in ws.nested.get(d, ()) if j in js_closure]: js_closure[d] = {d}.union(*(js_closure[j] for j in nested))
     lock = root/'pnpm-lock.yaml'
     def stale():
         if force: return artifacts
-        dirs = set(packages) | set(selected_wasm) | {d for _,d in py}
+        dirs = set(packages) | set(wasm_owner.values()) | py_dirs
         mtimes = {d: _src_mtime(d) if d.exists() else 0 for d in dirs}
         for pkg, owner in wasm_owner.items(): mtimes[pkg] = mtimes[owner] = max(mtimes[pkg], mtimes[owner])
         lock_mtime = lock.stat().st_mtime if lock.exists() else 0
@@ -887,8 +876,8 @@ def _merge_shared(data: dict, shared: dict) -> dict:
 
 def _rel_ws_path(root: Path, d: Path) -> str: return Path(os.path.relpath(d.resolve(), root.resolve())).as_posix()
 
-def _native_projects(dirs):
-    return [p for p in map(CargoProject, dirs) if p.is_native]
+def _native_projects(projects):
+    return [p for p in projects if p.is_native]
 
 def _wasm_package_spec(d: Path, cfg) -> tuple[str, Path] | None:
     "Static `(npm_name, output_dir)` from `[tool.fastws].wasm-package`, or None."
@@ -915,9 +904,8 @@ def _pnpm_patterns(root: Path) -> list[str]:
 def _discover(root: Path, entries):
     "Python uses listed checkouts. JS and WASM also include unlisted directories under the workspace root."
     exclude = _fastws_cfg(root).get("exclude", [])
-    listed = {d.resolve():extras for _,d,extras in entries if not _is_excluded(root, d, exclude)}
-    python = {d:_pyproject(d) for d in listed}
-    projects = [(name, d, extras) for d,extras in listed.items() if (name := _project_name(python[d]))]
+    listed = {d.resolve():_project(d, extras) for _,d,extras in entries if not _is_excluded(root, d, exclude)}
+    projects = [p for p in listed.values() if p and p.name]
 
     def ok(d):
         return (not d.name.startswith((".", "_")) and d.name != "node_modules"
@@ -937,8 +925,10 @@ def _discover(root: Path, entries):
 
     wasm, nested, superseded = {}, {}, set()
     for d in repos:
-        cfg = _fastws_cfg(d, python.get(d))
-        if spec := _wasm_package_spec(d, cfg): wasm[d] = spec
+        p = listed[d] if d in listed else _project(d)
+        if p is None: continue
+        cfg = _fastws_cfg(d, p)
+        if spec := _wasm_package_spec(d, cfg): wasm[p] = spec
         if not (d/"pyproject.toml").is_file(): continue
         if paths := _js_package_specs(d, cfg):
             nested[d] = paths
@@ -947,7 +937,7 @@ def _discover(root: Path, entries):
             if npm.get(d, {}).get("name") == spec[0]: superseded.add(spec[1])
             else: members.append(spec[1])
     js = list(dict.fromkeys(d.resolve() for d in members if ok(d) and d.resolve() not in superseded))
-    return AttrDict(projects=projects, js=js, wasm=wasm, nested=nested, npm=npm, python=python)
+    return AttrDict(projects=projects, js=js, wasm=wasm, nested=nested, npm=npm)
 
 _VP_AGE_EXCLUDES = (
     ("vite-plus", ("vite-plus", "@voidzero-dev/vite-plus-*")),
@@ -1065,16 +1055,16 @@ def _build_wasm(repo: Path, env: dict|None):
     cmd_env["CARGO_TARGET_DIR"] = str(target)
     subprocess.run(cmd, cwd=repo, env=cmd_env, check=True)
 
-def _build_native_and_wasm(native: list[CargoProject], wasm_pkgs, workers: int, *, env_fn=None):
+def _build_native_and_wasm(native: list[Project], wasm_pkgs, workers: int, *, env_fn=None):
     "Build native Rust/Python projects and wasm packages concurrently, then run post-develop hooks and refresh wasm assets."
     if not native and not wasm_pkgs: return
-    envs = {d: env_fn(d) for d in wasm_pkgs.keys() | {p.root for p in native}} if env_fn else {}
-    jobs = [partial(_build_wasm, d, env=envs.get(d)) for d in wasm_pkgs]
-    jobs.extend(partial(p.develop, env=envs.get(p.root), post=False) for p in native)
+    envs = {p: env_fn(p.root) for p in {*wasm_pkgs, *native}} if env_fn else {}
+    jobs = [partial(_build_wasm, p.root, env=envs.get(p)) for p in wasm_pkgs]
+    jobs.extend(partial(p.develop, env=envs.get(p), post=False) for p in native)
     with ThreadPoolExecutor(max_workers=workers) as ex: list(ex.map(lambda fn: fn(), jobs))
-    refresh = [p.root for p in native if p.post_develop(env=envs.get(p.root)) and p.root in wasm_pkgs]
+    refresh = [p for p in native if p.post_develop(env=envs.get(p)) and p in wasm_pkgs]
     if refresh:
-        with ThreadPoolExecutor(max_workers=workers) as ex: list(ex.map(lambda d: _build_wasm(d, env=envs.get(d)), refresh))
+        with ThreadPoolExecutor(max_workers=workers) as ex: list(ex.map(lambda p: _build_wasm(p.root, env=envs.get(p)), refresh))
 
 def _run_quiet(cmd: list[str], cwd: Path):
     "Run `cmd`, hiding routine output on success and printing captured output to stderr on failure."
@@ -1138,7 +1128,7 @@ async def ws_sync(
             if cargo_up and cargo.crates:
                 _rustup_update(root)
                 _cargo_update(cargo.crates, workers)
-            native = _native_projects(d for _,d,_ in projects)
+            native = _native_projects(projects)
             venv = Venv.active(root, required=bool(projects))
             if projects: venv.install(root, projects, upgrade=up)
             if venv: venv.write_pytest_pth()
@@ -1240,7 +1230,7 @@ def ws_remove(
             raise SystemExit("Refusing to remove:\n" + "\n".join(f"  - {i}" for i in issues))
         targets[d] = repo
     venv = Venv.active(root, required=False)
-    pkg_names = venv.owned_editables([(name,d) for d in targets if (name := _project_name(_pyproject(d)))]) if venv else []
+    pkg_names = venv.owned_editables([p for d in targets if (p := _project(d)) and p.name]) if venv else []
     keys = {_repo_key(r) for r in targets.values()}
     for path in (repos_path, local_path): _remove_from_repos_file(path, keys)
     for d in targets:

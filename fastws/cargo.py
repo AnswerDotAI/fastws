@@ -1,9 +1,9 @@
-r"""Build and install Cargo artifacts for mixed Rust/Python projects.
+r"""Workspace projects, Cargo builds and artifact installation.
 
-`fastws.cargo` is not re-exported from `fastws`, so import it explicitly:
+`Project` is also available from `fastws`. Import standalone Cargo helpers from this module:
 
 ```python
-from fastws.cargo import CargoProject
+from fastws.cargo import Project, cargo, members, sources
 ```
 
 Cargo command failures raise `subprocess.CalledProcessError` with Cargo's standard error; missing `pyproject.toml` settings raise `ConfigError`.
@@ -11,25 +11,34 @@ Cargo command failures raise `subprocess.CalledProcessError` with Cargo's standa
 # - order: 1
 # - title: Cargo builds and artifact installation
 
-__all__ = ["CargoProject", "cargo", "members", "sources", "replace", "ConfigError"]
+__all__ = ["Project", "cargo", "members", "sources", "replace", "ConfigError"]
 
 import json, os, re, shutil, subprocess, sys, sysconfig
 from fastcore.xtras import Path, loads_jsonl
 from .venv import Venv
 
-class CargoProject:
-    """A project's directory and build settings, read once from `pyproject.toml`.
+class Project:
+    """A checkout and its Python and Cargo settings, read once from `pyproject.toml`. `name` is None for checkouts without a Python package or with a template name.
 
     `develop` installs the extension and opted-in binaries. With `local=True` it installs the extension in-tree without touching `.venv`, for isolated git worktrees. `build` returns Cargo artifacts and `stage_binaries` prepares native binaries for wheels.
     """
     def __init__(self,
-        root:str|Path, # Project directory containing `Cargo.toml` and optional `pyproject.toml` (expands `~`)
+        root:str|Path, # Checkout directory (expands `~`)
+        extras=(), # Python extras selected in the workspace repo lists
     ):
-        self.root = Path(root).expanduser()
+        self.root = Path(root).expanduser().resolve()
+        self.extras = extras
         cfg = self.root/'pyproject.toml'
-        self.tool = cfg.read_toml().get('tool', {}) if cfg.exists() else {}
-        self.maturin = self.tool.get('maturin', {})
-        self.fastws = self.tool.get('fastws', {})
+        pyproject = cfg.read_toml() if cfg.is_file() else {}
+        package = pyproject.get('project', {})
+        name = package.get('name')
+        self.name = name if isinstance(name, str) and name and '{' not in name and '}' not in name else None
+        build = pyproject.get('build-system', {})
+        self.backend = build.get('build-backend')
+        self.dependencies = package.get('dependencies', []) + build.get('requires', [])
+        tool = pyproject.get('tool', {})
+        self.maturin = tool.get('maturin', {})
+        self.fastws = tool.get('fastws', {})
         self.bin_only = self.maturin.get('bindings') == 'bin'
         self.py_src = self.root/self.maturin['python-source'] if 'python-source' in self.maturin else None
         self.data = self.root/data if (data := self.maturin.get('data')) else None

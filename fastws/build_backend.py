@@ -11,13 +11,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile, ZIP_DEFLATED
 import maturin
-from .cargo import CargoProject
+from .cargo import Project
 
 METADATA_ONLY = 'metadata-only' # PEP 660 config setting set by fastws (`-C metadata-only=1`) so editable installs leave Rust builds to `cargo develop`
 
 
 def _stage(config_settings, default_profile='release'):
-    project = CargoProject(Path.cwd())
+    project = Project(Path.cwd())
     if not project.native_binaries: return
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument('--profile')
@@ -54,7 +54,7 @@ def build_editable(
         _stage(config_settings, default_profile='dev')
         return maturin.build_editable(wheel_directory, config_settings, metadata_directory)
     with TemporaryDirectory() as tmp:
-        project = CargoProject(Path.cwd())
+        project = Project(Path.cwd())
         info = Path(metadata_directory) if metadata_directory else Path(tmp)/_prepare_metadata(project, tmp, config_settings)
         name = info.name.removesuffix('.dist-info')
         tag = next(line.removeprefix('Tag: ') for line in (info/'WHEEL').read_text().splitlines() if line.startswith('Tag: '))
@@ -77,7 +77,7 @@ def prepare_metadata_for_build_wheel(
     config_settings:dict=None, # PEP 517 config settings forwarded to `maturin`
 )->str: # Name of the created `.dist-info` directory
     "Ensure `tool.maturin.data` exists if configured, then delegate metadata preparation to `maturin`."
-    return _prepare_metadata(CargoProject(Path.cwd()), metadata_directory, config_settings)
+    return _prepare_metadata(Project(Path.cwd()), metadata_directory, config_settings)
 
 def _prepare_metadata(project, metadata_directory, config_settings):
     if project.data: project.data.mkdir(parents=True, exist_ok=True)

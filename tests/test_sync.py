@@ -80,7 +80,7 @@ def test_workspace_discovery_and_config(tmp_path, monkeypatch):
     root, entries = core._ws_entries(ws)
     for d in (ws/'skipme', ws/'unlisted', ext): (d/'package.json').write_text('{}')
     members = core._discover(root, entries)
-    assert members.projects == [
+    assert [(p.name, p.root, p.extras) for p in members.projects] == [
         ('my-app', (ws/'app').resolve(), {'dev', 'test'}),
         ('ext-pkg', ext.resolve(), {'docs'}),
     ]
