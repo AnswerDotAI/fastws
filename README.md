@@ -143,6 +143,30 @@ Pull updates in parallel. A batched GraphQL request checks which GitHub origins 
 ws-pull
 ```
 
+### `ws-index`
+
+`ws-sync` builds a code index when `nlines>=0.1.2` is installed. Run `ws-index` between syncs to pick up local changes without pulling, installing or building anything. It prints the cache path and number of files added, changed or removed.
+
+```bash
+pip install 'nlines>=0.1.2'
+ws-index
+ws-index --workspace ~/aai-ws
+```
+
+The index covers checkouts in `repos.txt` and `repos-local.txt`, including external paths. Each workspace has one index under `$XDG_CACHE_HOME/nlines` (default `~/.cache/nlines`). Using `--repos-file` replaces the selection for that workspace.
+
+The index includes production Python, Rust, JavaScript, TypeScript and TSX files. For fastship projects, run `ship-export` before `ws-index` so definitions point to the current Python files. Use `nlines defs L.first` from inside the workspace to print the matching file locations, or add `--json` for editor integration.
+
+In Python, `ws_index()` opens the cached snapshot without scanning files. Matches are candidates by name, not proof that a call resolves to a particular definition.
+
+```python
+from fastws import ws_index
+
+idx = ws_index()
+idx.defs('listify')
+idx.callers('listify')
+```
+
 ### `ws-status`
 
 Show uncommitted changes and unpushed commits across the workspace root and member repos:
@@ -167,7 +191,7 @@ In `--summary`, `Other` combines edits to multiline string continuations, docstr
 
 The detailed views compare the working tree with `HEAD` and include untracked files. If you stage an edit and then undo it in the working tree, plain `ws-status` shows the staged and unstaged changes. The detailed views omit the file because its contents match `HEAD`.
 
-`nlines` counts source edits, including changes to notebook code cells. Files with only binary changes, generated exports or notebook output changes still appear with zero edits.
+For fastship projects, run `ship-export` before reviewing changes. `nlines` counts the exported Python files and treats unexported notebook cells as tests. Changes to notebook outputs, binary files and generated boilerplate contribute zero edits.
 
 ### `ws-branches`
 
@@ -209,6 +233,15 @@ cargo develop --profile quick
 ```
 
 Run from the project root, or give its directory with `--path`. The command reads `python-source`, `module-name`, `manifest-path`, `bindings` and features from `[tool.maturin]`. `[tool.fastws] dev-profile = "quick"` selects a project's default for `cargo develop` (otherwise `release`). An explicit `--profile NAME` overrides the project default. Mixed projects must produce a `cdylib` and set `python-source`; `bindings = "bin"` projects build and install their binary targets directly into the active venv. Pass `--local` in a Git worktree to install the compiled extension inside `<root>/<python-source>/` without modifying `.venv`.
+
+In Python, create a `CargoProject` once per project. `build`, `develop`, `post_develop` and `stage_binaries` share the `pyproject.toml` settings read at construction. The standalone `cargo`, `members` and `sources` functions also work in Rust projects without Python packaging.
+
+```python
+from fastws.cargo import CargoProject
+
+project = CargoProject('.')
+project.develop(local=True)
+```
 
 Workspace `fastws.toml` `cargo = "/path/to/cargo"` (or legacy `[tool.fastws]`) optionally selects one explicit Cargo executable for fastws builds, checks, metadata and tests, including nextest's subordinate Cargo calls. A missing executable fails without falling back. With no selection, subprocess uses its normal PATH and working-directory rules. Upstream Cargo stays installed and usable; manifests, profiles, features and package selection are unchanged.
 
@@ -268,6 +301,7 @@ Syncing proceeds in this order:
 2. Read the updated shared and local lists and clone missing repos. Clone failures stop the sync before installation.
 3. Pull project updates, using the same changed-origin check as `ws-pull`.
 4. Update workspace metadata and install the projects.
+5. Refresh the [code index](#ws-index) if `nlines>=0.1.2` is installed.
 
 By default, `ws-sync` locates the workspace root by walking the current directory and its ancestors for `repos.txt`, `repos-local.txt`, or `fastws.toml`, falling back to the active `VIRTUAL_ENV` parent.
 

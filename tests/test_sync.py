@@ -62,7 +62,7 @@ def test_invalid_repo_extras(entry):
     with pytest.raises(SystemExit, match='Invalid repo entry'): core._resolve_add_target(core.Path('/ws'), entry)
 
 
-def test_workspace_discovery_and_config(tmp_path):
+def test_workspace_discovery_and_config(tmp_path, monkeypatch):
     ws, ext, group = tmp_path/'ws', tmp_path/'external checkout', tmp_path/'group'
     (ws/'app'/'src').mkdir(parents=True)
     (ws/'repos.txt').write_text(f'org/app[dev]\norg/skipme\norg/group {group}\norg/tmpl\n')
@@ -77,11 +77,19 @@ def test_workspace_discovery_and_config(tmp_path):
     assert core._fastws_cfg(ws) == {'exclude': ['skipme'], 'release_exclude': ['app']}
     assert core._add_repo(ws/'repos.txt', *core._resolve_add_target(ws, f'org/ext[docs] {ext}'))
     assert not core._add_repo(ws/'repos.txt', *core._resolve_add_target(ws, 'ORG/ext[test]'))
-    assert core._workspace_projects(*core._ws_entries(ws)) == [
+    root, entries = core._ws_entries(ws)
+    for d in (ws/'skipme', ws/'unlisted', ext): (d/'package.json').write_text('{}')
+    members = core._discover(root, entries)
+    assert members.projects == [
         ('my-app', (ws/'app').resolve(), {'dev', 'test'}),
         ('ext-pkg', ext.resolve(), {'docs'}),
     ]
-    assert ws/'skipme' not in core._repo_roots(ws)
+    assert set(members.js) == {(ws/'unlisted').resolve(), ext.resolve()}
+
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path/'cache'))
+    for d in (ws/'app', ext, ws/'unlisted'): (d/'module.py').write_text('def shared(): pass')
+    core.ws_index(ws).update(core._checkout_dirs(entries))
+    assert {core.Path(m.root) for m in core.ws_index(ws).defs('shared')} == {(ws/'app').resolve(), ext.resolve()}
 
 @pytest.mark.skipif(os.name == 'nt', reason='Unix shell wrapper test')
 def test_rustc_wrapper_preserves_custom_and_migrates_legacy(tmp_path):
@@ -89,7 +97,7 @@ def test_rustc_wrapper_preserves_custom_and_migrates_legacy(tmp_path):
     old_wrap, legacy, wrap = tmp_path/'.cargo'/'rustc-wrapper', tmp_path/'.cargo'/'rustc-lock', tmp_path/'wrap'
     config.parent.mkdir()
     config.write_text(f'[build]\nrustc-wrapper = "{wrap}"\n')
-    core._sync_cargo_wrapper(tmp_path)
+    core._CargoConfig(tmp_path).sync_wrapper()
     assert core.tomllib.loads(config.read_text())['build']['rustc-wrapper'] == str(wrap)
     assert not script.exists()
 
@@ -103,9 +111,9 @@ def test_rustc_wrapper_preserves_custom_and_migrates_legacy(tmp_path):
     old_wrap.write_text('#!/bin/sh\n')
     (tmp_path/'.cargo'/'sccache.toml').write_text('[cache.multilevel]\nchain = ["disk", "s3"]\n[cache.disk]\ndir = "/tmp/sc"\n[cache.s3]\nbucket = "old"\n')
     config.write_text(f'[build]\nrustc-wrapper = "{old_wrap}"\n')
-    core._sync_cargo_wrapper(tmp_path, env={'PATH': str(fake_bin)})
+    core._CargoConfig(tmp_path).sync_wrapper(env={'PATH': str(fake_bin)})
     assert not legacy.exists() and not old_wrap.exists()
-    assert core.tomllib.loads(config.read_text())['build']['rustc-wrapper'] == str(script)
+    assert config.read_toml() == {'build': {'rustc-wrapper': str(script)}}
     assert subprocess.run([str(script), 'hi'], capture_output=True, text=True, check=True).stdout == f'conf={tmp_path/".cargo/sccache.toml"} args=hi'
     sc_data = core.tomllib.loads((tmp_path/'.cargo'/'sccache.toml').read_text())
     assert sc_data['cache'] == {'disk': {'dir': '/tmp/sc'}} and 'AWS_PROFILE' not in script.read_text()
@@ -113,7 +121,7 @@ def test_rustc_wrapper_preserves_custom_and_migrates_legacy(tmp_path):
     # Upgrades bare sccache path to wrapper script when workspace sccache.toml exists
     script.unlink()
     config.write_text(f'[build]\nrustc-wrapper = "{sc}"\n')
-    core._sync_cargo_wrapper(tmp_path, env={'PATH': str(fake_bin)})
+    core._CargoConfig(tmp_path).sync_wrapper(env={'PATH': str(fake_bin)})
     assert core.tomllib.loads(config.read_text())['build']['rustc-wrapper'] == str(script)
     assert script.exists()
 
@@ -159,7 +167,10 @@ crate1 = { path = "../crate1", version = "0.1" }''')
     config = root/'.cargo'/'config.toml'
     config.parent.mkdir()
     config.write_text(f'''[term]
-quiet = true
+quiet = false
+
+[build]
+rustc-wrapper = "custom"
 
 [patch.crates-io]
 foreign = {{ path = "/elsewhere/foreign" }}
@@ -167,7 +178,7 @@ gone = {{ path = "{root.as_posix()}/gone" }}
 
 [unstable]
 checksum-freshness = true''')
-    added, removed = core._sync_cargo_patches(root, root_dir=True)
+    added, removed = core.cargo_setup(root, root_dir=True)
     data = config.read_toml()
     assert "https://example.com/nested" not in data['patch']
     cio = data['patch']['crates-io']
@@ -176,10 +187,10 @@ checksum-freshness = true''')
     assert cio['family-sub']['path'] == str(family_d/'sub')  # required as a dev-dependency
     assert cio['helper']['path'] == str(helper_d)  # required in `[workspace.dependencies]`
     assert data['patch']['https://example.com/family']['family']['path'] == str(family_d)  # git deps on local crates get their URL table, published or not
-    assert data['term']['quiet'] is True  # other sections untouched
+    assert data['term']['quiet'] is False and data['build']['rustc-wrapper'] == 'custom'  # other sections untouched
     assert set(added) == {'family', 'family-sub', 'helper'} and removed == ['gone']
     assert data['unstable'] == {'root-dir': str(root), 'checksum-freshness': True}
-    assert core._sync_cargo_patches(root) == ([], [])
+    assert core.cargo_setup(root) == ([], [])
 
 
 def test_sync_ws_pnpm_workspace_and_package_json():
@@ -198,8 +209,9 @@ def test_sync_ws_pnpm_workspace_and_package_json():
     assert data['overrides'] == {'keep': '1.0.0', 'vite@*': 'npm:@voidzero-dev/vite-plus-core@8.4.0', 'vitest@*': '5.2.0'}
 
     ws_shared2 = core.yaml.safe_load('allowBuilds:\n  esbuild: true\nminimumReleaseAgeExclude:\n  - custom-pkg\noverrides:\n  vite: npm:@voidzero-dev/vite-plus-core@8.3.8000\n  vitest: 5.1.0\n')
+    del data['overrides']['keep']
     data, _, _ = core.merge_pnpm_workspace(data, ['app'], root, ws_shared2, toolchain=tc)
-    assert data['overrides'] == dict(keep='1.0.0', vite='npm:@voidzero-dev/vite-plus-core@8.3.8000', vitest='5.1.0')
+    assert data['overrides'] == dict(vite='npm:@voidzero-dev/vite-plus-core@8.3.8000', vitest='5.1.0')
     assert data['minimumReleaseAgeExclude'] == ['vite-plus', '@voidzero-dev/vite-plus-*', 'vitest', '@vitest/*', 'custom-pkg']
 
     pkg = dict(name='local', workspaces=['stale'], devDependencies={'keep': '1'})

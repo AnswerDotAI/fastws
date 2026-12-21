@@ -18,7 +18,7 @@ from fastgit import Git
 from ghapi.core import EMPTY_TREE_SHA, GhApi
 from ghapi.page import paged
 
-from .core import _load_repo_entries, _resolve_path, _ws_root
+from .core import _resolve_path, _ws_entries
 
 _prompt = r'''Write one or two short Markdown paragraphs for developers who use this project.
 Explain user-visible features, behavior changes, important fixes, and breaking changes or migration steps.
@@ -67,8 +67,10 @@ async def _release_context(g, releases, since, until):
         evidence.append(f'Release {tag}:\n{body}')
     return ', '.join(links), '\n\n'.join(evidence)
 
-async def _repo_news(entry, since, until, commits, model, max_chars):
+async def _repo_news(entry, saved, since, until, commits, model, max_chars):
     repo, path, _ = entry
+    key = repo.casefold()
+    if key in saved: since = _date(saved[key])
     owner, name = repo_details(repo)
     api, g = GhApi(owner=owner, repo=name), Git(path, sync=False, raise_exc=True)
     if commits:
@@ -118,8 +120,7 @@ async def ws_news(
     end = _date(until) if until else started
     start = _date(since) if since else end - timedelta(days=days)
     if start >= end: raise SystemExit('--since must precede --until')
-    root = _ws_root(workspace)
-    entries = _load_repo_entries(_resolve_path(root, repos_file), root)
+    root, entries = _ws_entries(workspace, repos_file)
     if project: entries = [e for e in entries if project.casefold() in (e[0].casefold(), e[0].split('/')[-1].casefold())]
     if not entries: raise SystemExit('No matching workspace repos')
     state, checkpoint = {}, None
@@ -128,12 +129,11 @@ async def ws_news(
         checkpoint = _resolve_path(root, Git(root, raise_exc=True).rev_parse('--git-path', 'fastws-news.json'))
         if checkpoint.exists(): state = json.loads(checkpoint.read_text())
     saved = state.setdefault(mode, {})
-    async def news(entry):
-        last = _date(saved[entry[0].casefold()]) if since_last and entry[0].casefold() in saved else start
-        return await _repo_news(entry, last, end, commits, model, max_chars)
+
     console, shown, failed = Console(), False, False
     with Console(stderr=True).status('Checking workspace news...'):
-        async for i, result in parallel_async_gen(news, entries, n_workers=workers, return_exceptions=True):
+        results = parallel_async_gen(_repo_news, entries, saved, start, end, commits, model, max_chars, n_workers=workers, return_exceptions=True)
+        async for i, result in results:
             repo = entries[i][0]
             if isinstance(result, Exception):
                 print(f'{repo}: ERROR {result}', file=sys.stderr)

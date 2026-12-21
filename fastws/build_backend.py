@@ -11,15 +11,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile, ZIP_DEFLATED
 import maturin
-from .cargo import settings, stage_binaries
+from .cargo import CargoProject
 
 METADATA_ONLY = 'metadata-only' # PEP 660 config setting set by fastws (`-C metadata-only=1`) so editable installs leave Rust builds to `cargo develop`
 
 
 def _stage(config_settings, default_profile='release'):
-    root = Path.cwd()
-    tool = settings(root)
-    if not tool.get('fastws', {}).get('native-binaries'): return
+    project = CargoProject(Path.cwd())
+    if not project.native_binaries: return
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument('--profile')
     parser.add_argument('--release', '-r', action='store_true')
@@ -30,8 +29,8 @@ def _stage(config_settings, default_profile='release'):
     parser.add_argument('--zig', action='store_true')
     parser.add_argument('--manylinux', '--compatibility')
     args, _ = parser.parse_known_args(maturin.get_maturin_pep517_args(config_settings))
-    profile = args.profile or ('release' if args.release else tool['maturin'].get('profile', default_profile))
-    stage_binaries(root, profile, args.target, args.features, args.all_features, args.no_default_features,
+    profile = args.profile or ('release' if args.release else project.maturin.get('profile', default_profile))
+    project.stage_binaries(profile, args.target, args.features, args.all_features, args.no_default_features,
         zig=args.zig, manylinux=args.manylinux)
 
 
@@ -55,12 +54,12 @@ def build_editable(
         _stage(config_settings, default_profile='dev')
         return maturin.build_editable(wheel_directory, config_settings, metadata_directory)
     with TemporaryDirectory() as tmp:
-        info = Path(metadata_directory) if metadata_directory else Path(tmp)/prepare_metadata_for_build_editable(tmp, config_settings)
+        project = CargoProject(Path.cwd())
+        info = Path(metadata_directory) if metadata_directory else Path(tmp)/_prepare_metadata(project, tmp, config_settings)
         name = info.name.removesuffix('.dist-info')
         tag = next(line.removeprefix('Tag: ') for line in (info/'WHEEL').read_text().splitlines() if line.startswith('Tag: '))
         files = {p.relative_to(info.parent).as_posix(): p.read_bytes() for p in info.rglob('*') if p.is_file() and p != info/'RECORD'}
-        root = Path.cwd()
-        if py_src := settings(root)['maturin'].get('python-source'): files[f'{name}.pth'] = f'{(root/py_src).resolve()}\n'.encode()
+        if py_src := project.py_src: files[f'{name}.pth'] = f'{py_src.resolve()}\n'.encode()
         record = f'{info.name}/RECORD'
         rows = [(path, 'sha256=' + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b'=').decode(), len(data))
             for path, data in files.items()]
@@ -78,7 +77,10 @@ def prepare_metadata_for_build_wheel(
     config_settings:dict=None, # PEP 517 config settings forwarded to `maturin`
 )->str: # Name of the created `.dist-info` directory
     "Ensure `tool.maturin.data` exists if configured, then delegate metadata preparation to `maturin`."
-    if data := settings(Path.cwd())['maturin'].get('data'): (Path.cwd()/data).mkdir(parents=True, exist_ok=True)
+    return _prepare_metadata(CargoProject(Path.cwd()), metadata_directory, config_settings)
+
+def _prepare_metadata(project, metadata_directory, config_settings):
+    if project.data: project.data.mkdir(parents=True, exist_ok=True)
     return maturin.prepare_metadata_for_build_wheel(metadata_directory, config_settings)
 
 
