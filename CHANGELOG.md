@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.0.52
+
+### New Features
+
+- Add Workspace and improve setup, editable removal and mixed builds ([#84](https://github.com/AnswerDotAI/fastws/pull/84)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.51
 
 ### Bug Fixes
