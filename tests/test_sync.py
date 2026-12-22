@@ -73,13 +73,14 @@ def test_workspace_discovery_and_config(tmp_path, monkeypatch):
         d.mkdir(parents=True, exist_ok=True)
         (d/'pyproject.toml').write_text(f'[project]\nname = "{name}"\n')
 
-    assert core._ws_root(start=ws/'app'/'src') == ws.resolve()
-    assert core._fastws_cfg(ws) == {'exclude': ['skipme'], 'release_exclude': ['app']}
-    assert core._add_repo(ws/'repos.txt', *core._resolve_add_target(ws, f'org/ext[docs] {ext}'))
-    assert not core._add_repo(ws/'repos.txt', *core._resolve_add_target(ws, 'ORG/ext[test]'))
-    root, entries = core._ws_entries(ws)
+    workspace = core.Workspace(start=ws/'app'/'src')
+    assert workspace.root == ws.resolve()
+    assert workspace.config == {'exclude': ['skipme'], 'release_exclude': ['app']}
+    assert core._add_repo(core.Workspace(ws), *core._resolve_add_target(ws, f'org/ext[docs] {ext}'))
+    assert workspace.repos['org/ext'] == ext
+    assert not core._add_repo(workspace, *core._resolve_add_target(ws, 'ORG/ext[test]'))
     for d in (ws/'skipme', ws/'unlisted', ext): (d/'package.json').write_text('{}')
-    members = core._discover(root, entries)
+    members = workspace.members
     assert [(p.name, p.root, p.extras) for p in members.projects] == [
         ('my-app', (ws/'app').resolve(), {'dev', 'test'}),
         ('ext-pkg', ext.resolve(), {'docs'}),
@@ -88,7 +89,7 @@ def test_workspace_discovery_and_config(tmp_path, monkeypatch):
 
     monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path/'cache'))
     for d in (ws/'app', ext, ws/'unlisted'): (d/'module.py').write_text('def shared(): pass')
-    core.ws_index(ws).update(core._checkout_dirs(entries))
+    core.ws_index(ws).update(workspace.repos.values())
     assert {core.Path(m.root) for m in core.ws_index(ws).defs('shared')} == {(ws/'app').resolve(), ext.resolve()}
 
 @pytest.mark.skipif(os.name == 'nt', reason='Unix shell wrapper test')
@@ -97,7 +98,7 @@ def test_rustc_wrapper_preserves_custom_and_migrates_legacy(tmp_path):
     old_wrap, legacy, wrap = tmp_path/'.cargo'/'rustc-wrapper', tmp_path/'.cargo'/'rustc-lock', tmp_path/'wrap'
     config.parent.mkdir()
     config.write_text(f'[build]\nrustc-wrapper = "{wrap}"\n')
-    core._CargoConfig(tmp_path).sync_wrapper()
+    core._CargoConfig(core.Workspace(tmp_path)).sync_wrapper()
     assert core.tomllib.loads(config.read_text())['build']['rustc-wrapper'] == str(wrap)
     assert not script.exists()
 
@@ -111,7 +112,7 @@ def test_rustc_wrapper_preserves_custom_and_migrates_legacy(tmp_path):
     old_wrap.write_text('#!/bin/sh\n')
     (tmp_path/'.cargo'/'sccache.toml').write_text('[cache.multilevel]\nchain = ["disk", "s3"]\n[cache.disk]\ndir = "/tmp/sc"\n[cache.s3]\nbucket = "old"\n')
     config.write_text(f'[build]\nrustc-wrapper = "{old_wrap}"\n')
-    core._CargoConfig(tmp_path).sync_wrapper(env={'PATH': str(fake_bin)})
+    core._CargoConfig(core.Workspace(tmp_path)).sync_wrapper(env={'PATH': str(fake_bin)})
     assert not legacy.exists() and not old_wrap.exists()
     assert config.read_toml() == {'build': {'rustc-wrapper': str(script)}}
     assert subprocess.run([str(script), 'hi'], capture_output=True, text=True, check=True).stdout == f'conf={tmp_path/".cargo/sccache.toml"} args=hi'
@@ -121,9 +122,19 @@ def test_rustc_wrapper_preserves_custom_and_migrates_legacy(tmp_path):
     # Upgrades bare sccache path to wrapper script when workspace sccache.toml exists
     script.unlink()
     config.write_text(f'[build]\nrustc-wrapper = "{sc}"\n')
-    core._CargoConfig(tmp_path).sync_wrapper(env={'PATH': str(fake_bin)})
+    core._CargoConfig(core.Workspace(tmp_path)).sync_wrapper(env={'PATH': str(fake_bin)})
     assert core.tomllib.loads(config.read_text())['build']['rustc-wrapper'] == str(script)
     assert script.exists()
+
+
+def test_checkout_ownership(tmp_path):
+    missing = tmp_path/'gone away'
+    for name,path,editable in [('ours',missing,True), ('other',tmp_path/'elsewhere',True), ('wheel',missing,False)]:
+        dist = tmp_path/'Lib/site-packages'/f'{name}-1.dist-info'
+        dist.mkdir(parents=True)
+        (dist/'METADATA').write_text(f'Name: {name}\nVersion: 1\n')
+        (dist/'direct_url.json').write_json(dict(url=path.as_uri(), dir_info=dict(editable=editable)))
+    assert core.Venv(tmp_path).owned_editables({missing.resolve()}) == ['ours']
 
 
 def test_ws_remove(tmp_path):

@@ -17,7 +17,7 @@ from fastcore.xtras import repo_details
 from ghapi.core import GhApi, dep_closure, local_dep_graph
 from packaging.version import InvalidVersion, Version
 
-from .core import _fastws_cfg, _repo_dir, _ws_entries, _ws_root
+from .core import Workspace, _repo_dir
 
 # Start-of-message regexes for commits that need no release (curation noise, CI config, docs regen)
 DEFAULT_SKIP = ["bump$", "Bump version to ", "meta", "auto", "README", "regen readme", "nbdev regen",
@@ -45,31 +45,32 @@ async def check_releases(
 
     Passing `project` (or running inside a member checkout) restricts the check to that package's transitive dependency closure, or to the package itself with `nodeps=True`. Repos listed in `fastws.toml` `release_exclude` (or `[tool.fastws].release_exclude`) are skipped.
     """
-    root, entries = _ws_entries(workspace, repos_file)
-    repos = _release_repos(root, entries, project, nodeps)
-    res = await parallel_async(check_release, repos, skip=_skip_pats(skip, root), return_exceptions=True)
+    ws = Workspace(workspace, repos_file)
+    repos = _release_repos(ws, project, nodeps)
+    res = await parallel_async(check_release, repos, skip=_skip_pats(skip, ws), return_exceptions=True)
     return ReleaseReport(zip(repos.values(), res))
 
-def _release_repos(root, entries, project, nodeps):
+def _release_repos(ws, project, nodeps):
     "Map GitHub specs to display names, selecting dependencies by checkout path."
+    entries = ws.repos.items()
     if project is None:
         cwd = Path.cwd().resolve()
-        project = next((d.name for _,d,_ in entries if cwd.is_relative_to(d.resolve())), None)
+        project = next((d.name for _,d in entries if cwd.is_relative_to(d.resolve())), None)
     if nodeps and not project: raise SystemExit("nodeps requires a project: pass one, or run from inside a repo")
     if project:
-        g = local_dep_graph(root)
+        g = local_dep_graph(ws.root)
         key = project.casefold()
         if key not in g: key = next((k for k, v in g.items() if v[0].casefold() == key), key)
         dirs = {g[key][0]} if nodeps else dep_closure(key, g)
-        paths = {(root/d).resolve() for d in dirs}
+        paths = {(ws.root/d).resolve() for d in dirs}
         entries = [e for e in entries if e[1].resolve() in paths]
-    excl = {e.casefold() for e in _fastws_cfg(root).get("release_exclude", [])}
-    return {r:name for r,_,_ in entries if (name := _repo_dir(r)).casefold() not in excl}
+    excl = {e.casefold() for e in ws.config.get("release_exclude", [])}
+    return {r:name for r,_ in entries if (name := _repo_dir(r)).casefold() not in excl}
 
-def _skip_pats(skip, root: Path|None = None) -> list[re.Pattern]:
+def _skip_pats(skip, ws: Workspace|None = None) -> list[re.Pattern]:
     "Compiled skip patterns: defaults + `[tool.fastws].release_skip` from the workspace `fastws.toml` (or `pyproject.toml`) + `skip`."
     pats = list(DEFAULT_SKIP)
-    pats += _fastws_cfg(root or _ws_root()).get("release_skip", [])
+    pats += (ws or Workspace()).config.get("release_skip", [])
     pats += [skip] if isinstance(skip, str) else list(skip or [])
     return [re.compile(p) for p in pats]
 

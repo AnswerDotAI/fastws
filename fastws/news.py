@@ -18,7 +18,7 @@ from fastgit import Git
 from ghapi.core import EMPTY_TREE_SHA, GhApi
 from ghapi.page import paged
 
-from .core import _resolve_path, _ws_entries
+from .core import Workspace
 
 _prompt = r'''Write one or two short Markdown paragraphs for developers who use this project.
 Explain user-visible features, behavior changes, important fixes, and breaking changes or migration steps.
@@ -68,7 +68,7 @@ async def _release_context(g, releases, since, until):
     return ', '.join(links), '\n\n'.join(evidence)
 
 async def _repo_news(entry, saved, since, until, commits, model, max_chars):
-    repo, path, _ = entry
+    repo, path = entry
     key = repo.casefold()
     if key in saved: since = _date(saved[key])
     owner, name = repo_details(repo)
@@ -120,13 +120,14 @@ async def ws_news(
     end = _date(until) if until else started
     start = _date(since) if since else end - timedelta(days=days)
     if start >= end: raise SystemExit('--since must precede --until')
-    root, entries = _ws_entries(workspace, repos_file)
+    ws = Workspace(workspace, repos_file)
+    entries = list(ws.repos.items())
     if project: entries = [e for e in entries if project.casefold() in (e[0].casefold(), e[0].split('/')[-1].casefold())]
     if not entries: raise SystemExit('No matching workspace repos')
     state, checkpoint = {}, None
     mode = 'commits' if commits else 'releases'
     if since_last:
-        checkpoint = _resolve_path(root, Git(root, raise_exc=True).rev_parse('--git-path', 'fastws-news.json'))
+        checkpoint = ws.root/Git(ws.root, raise_exc=True).rev_parse('--git-path', 'fastws-news.json')
         if checkpoint.exists(): state = json.loads(checkpoint.read_text())
     saved = state.setdefault(mode, {})
 

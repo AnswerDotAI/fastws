@@ -16,9 +16,9 @@ def test_release_selection_uses_checkout_paths(tmp_path):
     for d,name,deps in [('app', 'app', ['pkg']), ('checkout', 'pkg', [])]:
         (tmp_path/d).mkdir()
         (tmp_path/d/'pyproject.toml').write_text(f'[project]\nname = "{name}"\ndependencies = {deps!r}\n')
-    root,entries = relmod._ws_entries(tmp_path)
-    assert relmod._release_repos(root, entries, 'app', False) == {'org/app':'app', 'org/lib':'lib'}
-    assert relmod._release_repos(root, entries, 'checkout', True) == {'org/lib':'lib'}
+    ws = relmod.Workspace(tmp_path)
+    assert relmod._release_repos(ws, 'app', False) == {'org/app':'app', 'org/lib':'lib'}
+    assert relmod._release_repos(ws, 'checkout', True) == {'org/lib':'lib'}
 
 
 def test_release_report_keeps_repo_order_and_duplicate_names():

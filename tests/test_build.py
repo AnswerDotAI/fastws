@@ -1,5 +1,5 @@
 import json, shutil, subprocess, tarfile, pytest, fastws.core as core
-from fastws.cargo import Project, _maturin_flags, _zig_target
+from fastws.cargo import Project, _maturin_flags, _build_target
 from pathlib import Path
 
 
@@ -42,7 +42,7 @@ wasm-package = { name = "@example/unused-wasm", path = "wasm/pkg" }''')
     assets.mkdir(parents=True)
     (assets.parent/'package.json').write_text('{"private":true,"workspaces":["assets"]}')
     (assets/'package.json').write_text('{"name":"@example/assets","version":"1.0.0"}')
-    ws = core._discover(*core._ws_entries(root))
+    ws = core.Workspace(root).members
     assert root_wasm.resolve() in ws.js and (root_wasm/'wasm/pkg').resolve() not in ws.js
     py, packages, _ = core._build_selection(ws, 'APP')
     assert {p.name for p in py} == {'app', 'my-lib', 'external', 'unused-wasm', 'root-wasm'}
@@ -104,12 +104,12 @@ console.log('bundled app');
     style_pkg = dict(name='@example/styles', version='0.1.0', files=['generated.txt'], scripts={'build':'node build.js'})
     (styles/'package.json').write_text(json.dumps(style_pkg))
     (app/'package.json').write_text(json.dumps(dict(name='@example/app', version='0.1.0', files=['dist'], dependencies={'@example/styles':'^0.1.0'}, scripts={'build':'node build.js'})))
-    (app/'frontend').mkdir()
+    (app/'frontend/dist').mkdir(parents=True)
     (app/'frontend'/'package.json').write_text(json.dumps(dict(name='priv-fe', version='0.0.0', private=True,
-        scripts={'build': 'node -e "require(\'node:fs\').writeFileSync(\'built.txt\', \'ok\')"'})))
+        scripts={'build': 'node -e "require(\'node:fs\').writeFileSync(\'dist/built.txt\', \'ok\')"'})))
     _write_cached_vp_shared(tmp_path)
-    core._sync_ws_pnpm_workspace(tmp_path, core._discover(*core._ws_entries(tmp_path)).js)
-    core._sync_ws_package_json(tmp_path)
+    members = core.Workspace(tmp_path).members
+    members.js_config.sync(members.js, {})
     def build(): core.ws_build(workspace=str(tmp_path), project='office-app', workers=2)
     build()
     assert capfd.readouterr().out == f'{out}\n'
@@ -117,7 +117,7 @@ console.log('bundled app');
     app_tgz = out/'example-app-0.1.0.tgz'
     styles_tgz = out/'example-styles-0.1.0.tgz'
     assert _archive_text(sdist, 'dist/style.txt') == _archive_text(app_tgz, 'dist/style.txt') == 'first:1.0.0'
-    assert set(out.glob('*.tgz')) == {app_tgz, styles_tgz} and (app/'frontend'/'built.txt').read_text() == 'ok' 
+    assert set(out.glob('*.tgz')) == {app_tgz, styles_tgz} and (app/'frontend'/'dist/built.txt').read_text() == 'ok'
 
     # A dependency edit invalidates both generated app distributions, even though dist/ is a build output.
     (styles/'source.txt').write_text('second')
@@ -167,10 +167,11 @@ def test_maturin_flags_keep_encoded_arguments_and_avoid_duplicates():
     _maturin_flags(cmd, env, 'aarch64-apple-darwin')
     assert not cmd and env['CARGO_ENCODED_RUSTFLAGS'].split('\x1f') == flags + ['-C', 'link-arg=dynamic_lookup']
 
-def test_zig_target():
+def test_build_target():
     t = 'x86_64-unknown-linux-gnu'
-    assert _zig_target(t, '2_31') == _zig_target(t, '2.31') == _zig_target(t, 'manylinux_2_31') == f'{t}.2.31'
-    assert _zig_target(t, 'manylinux2014') == f'{t}.2.17'
-    assert _zig_target(f'{t}.2.17', '2_31') == f'{t}.2.17'
-    assert _zig_target('aarch64-apple-darwin', '2_31') == 'aarch64-apple-darwin'
-    assert _zig_target(t, 'off') == _zig_target(t, 'auto') == _zig_target(t, 'musllinux_1_2') == t
+    env = dict(CARGO_BUILD_TARGET=t)
+    assert _build_target(None, '2_31', env) == _build_target(t, '2.31', {}) == _build_target(t, 'manylinux_2_31', {}) == f'{t}.2.31'
+    assert _build_target(t, 'manylinux2014', {}) == f'{t}.2.17'
+    assert _build_target(f'{t}.2.17', '2_31', env) == f'{t}.2.17'
+    assert _build_target('aarch64-apple-darwin', '2_31', env) == 'aarch64-apple-darwin'
+    assert _build_target(t, 'off', {}) == _build_target(t, 'auto', {}) == _build_target(t, 'musllinux_1_2', {}) == t
