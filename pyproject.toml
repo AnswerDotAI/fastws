@@ -22,7 +22,7 @@ dependencies = [
   "pyyaml",
   "maturin>=1.13,<2.0",
 ]
-version = "0.0.52"
+version = "0.0.53"
 
 [project.optional-dependencies]
 dev = [
