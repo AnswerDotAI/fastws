@@ -1,7 +1,6 @@
 "Python virtual environments used by workspace and Cargo installs."
 import importlib.metadata, importlib.util, json, os, subprocess, sys, tomllib, urllib.parse, urllib.request
 from fastcore.xtras import Path, read_config_file, write_if_changed
-from packaging.utils import canonicalize_name
 
 _CLEAN_ENV_VARS = ("UV_PROJECT_ENVIRONMENT", "UV_PROJECT", "UV_WORKING_DIR", "UV_CONSTRAINT", "PIP_CONSTRAINT", "PYTHONNOUSERSITE", "RUSTYGATE_ENV_DIR", "JUPYGATE_ENV_DIR")
 
@@ -69,13 +68,11 @@ class Venv:
         cfg = read_config_file(self.path/'pyvenv.cfg', sectionless=True, interpolation=None)
         return cfg.get('include-system-site-packages', '').lower()=='true'
 
-    def owned_editables(self, projects):
-        "Names installed as editables from these projects."
-        if not projects or not (site := self.site_packages): return []
-        installed = {}
-        for dist in importlib.metadata.distributions(path=[str(site)]):
-            if name := dist.name: installed.setdefault(canonicalize_name(name), dist)
-        return [p.name for p in projects if (dist := installed.get(canonicalize_name(p.name))) and _editable_path(dist)==p.root]
+    def owned_editables(self, roots):
+        "Names installed as editables from the given resolved checkout paths, even if their manifests are gone."
+        if not roots or not (site := self.site_packages): return []
+        installs = importlib.metadata.distributions(path=[str(site)])
+        return [name for dist in installs if _editable_path(dist) in roots and (name := dist.name)]
 
     def install(self, root, projects, upgrade=False):
         "Install workspace projects as editables with pip or uv."

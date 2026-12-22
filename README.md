@@ -74,6 +74,17 @@ Keep `repos.txt` tracked in the workspace Git repo. Put personal additions in a 
 
 `--repos-file myrepos.txt` uses `myrepos-local.txt` alongside it. Either list may be absent. Removing a repo from the baseline leaves its checkout and any editable install in place. To keep syncing it, use `ws-add` with the checkout path.
 
+In Python, `Workspace` resolves the root without reading the lists. The first access to `repos` or `entries` reads both lists. `config` and `members` load separately on first access. Create a fresh `Workspace` after editing the lists or manifests.
+
+```python
+from fastws import Workspace
+
+ws = Workspace()            # Search from the current directory, or pass an explicit root
+ws.repos                    # {owner/repo: checkout Path}, including external and missing checkouts
+ws.entries                  # (owner/repo, path, extras) tuples
+ws.members.projects         # Python projects selected for installation
+```
+
 fastws does not generate a root `pyproject.toml` or `uv.lock`. Put optional workspace settings (`exclude`, `release_exclude`, `release_skip`, `cargo`, `cargo-target-dir`, `timing-lock`) in `fastws.toml` at the workspace root (legacy `[tool.fastws]` in `pyproject.toml` is still read as a fallback). Put personal `uv` resolver settings (`exclude-newer`, `exclude-newer-package`, `override-dependencies`) in `uv.toml` (and optional `overrides.txt`), which `uv pip install` discovers from the workspace root. Ignore generated and local files in the workspace repo (not in its member repos):
 
 ```gitignore

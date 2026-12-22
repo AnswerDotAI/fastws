@@ -100,7 +100,7 @@ class Project:
         library=True, # Build the library target?
         binaries=False, # Build the binary targets?
         profile=None, # Cargo profile; None: `tool.maturin.profile`, or Cargo's default
-        target=None, # Target triple; None: the host
+        target=None, # Target triple; None: `CARGO_BUILD_TARGET` or the host
         features=None, # Features to enable, as a list or a string; None: `tool.maturin.features`
         all_features=False, # Enable every feature? `tool.maturin`'s `all-features` also turns this on
         no_default_features=False, # Leave out the default features? `tool.maturin`'s `no-default-features` also turns this on
@@ -113,7 +113,7 @@ class Project:
         cfg = self.maturin
         cmd, env = _cargo_command('zigbuild' if zig else 'build', '--manifest-path', str((self.root/'Cargo.toml').resolve()),
             '--message-format=json-diagnostic-short', env=env, root=self.root)
-        if zig: target = _zig_target(target, manylinux, env)
+        target = _build_target(target, manylinux if zig else None, env)
         if library: cmd.append('--lib')
         if binaries: cmd.append('--bins')
         if profile := profile or cfg.get('profile'): cmd += ['--profile', profile]
@@ -139,7 +139,7 @@ class Project:
     def stage_binaries(
         self,
         profile:str=None, # Cargo profile; None uses `tool.maturin.profile` or Cargo's default
-        target:str=None, # Cargo target triple; None targets the host
+        target:str=None, # Cargo target triple; None uses `CARGO_BUILD_TARGET` or the host
         features=None, # Features to enable, as a list or comma/space-separated string
         all_features:bool=False, # Enable all Cargo features?
         no_default_features:bool=False, # Disable default Cargo features?
@@ -170,13 +170,13 @@ def cargo(
 
 def _cargo_command(*args, env, root):
     "One Cargo and optional shared target path for every fastws Cargo call."
-    from .core import _fastws_cfg, _ws_root
+    from .core import Workspace
     environment = os.environ | (env or {})
-    workspace = _ws_root(start=root)
-    cfg = _fastws_cfg(workspace)
+    workspace = Workspace(start=root)
+    cfg = workspace.config
     configured = cfg.get('cargo')
-    executable = str(workspace/Path(configured).expanduser()) if configured else 'cargo'
-    if 'cargo-target-dir' in cfg: environment.setdefault('CARGO_TARGET_DIR', str(workspace/Path(cfg['cargo-target-dir']).expanduser()))
+    executable = str(workspace.root/Path(configured).expanduser()) if configured else 'cargo'
+    if 'cargo-target-dir' in cfg: environment.setdefault('CARGO_TARGET_DIR', str(workspace.root/Path(cfg['cargo-target-dir']).expanduser()))
     environment['CARGO'] = executable
     return [executable, *args], environment
 
@@ -206,7 +206,6 @@ def sources(
 # chkstyle: ignore
 def _maturin_flags(cmd, env, target):
     "Match maturin's macOS linker flags so staged binaries and the extension reuse compiled dependencies."
-    target = target or env.get('CARGO_BUILD_TARGET')
     if not (target.endswith('-apple-darwin') if target else sys.platform == 'darwin'): return
     link_args = ['link-arg=-undefined', 'link-arg=dynamic_lookup']
     if 'CARGO_ENCODED_RUSTFLAGS' in env: flags = env['CARGO_ENCODED_RUSTFLAGS'].split('\x1f') if env['CARGO_ENCODED_RUSTFLAGS'] else []
@@ -226,14 +225,13 @@ _MANYLINUX_ALIASES = dict(manylinux2014='2.17', manylinux2010='2.12', manylinux1
 def _glibc_version(manylinux):
     if not manylinux: return None
     s = str(manylinux).strip().lower()
-    if s in ('off', 'linux', 'auto'): return None
     if s in _MANYLINUX_ALIASES: return _MANYLINUX_ALIASES[s]
     m = re.fullmatch(r'(?:manylinux_)?(\d+)[_.](\d+)', s)
     return f'{m[1]}.{m[2]}' if m else None
 
 
-def _zig_target(target, manylinux, env=None):
-    t = target or (env or {}).get('CARGO_BUILD_TARGET')
+def _build_target(target, manylinux, env):
+    t = target or env.get('CARGO_BUILD_TARGET')
     glibc = _glibc_version(manylinux)
     if not glibc: return t
     if not t: t = subprocess.run(['rustc', '--print', 'host-tuple'], capture_output=True, text=True, check=True, env=env).stdout.strip()
