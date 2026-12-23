@@ -51,13 +51,13 @@ async def _commit_context(g, ref, since, until):
 async def _release_context(g, releases, since, until):
     releases = sorted((r for r in releases if not r['draft'] and not r['prerelease']), key=lambda r: r['published_at'])
     selected = [r for r in releases if since < _date(r['published_at']) <= until]
-    if not selected: return '', ''
-    if any(not _has_notes(r['body'] or '') for r in selected): await g.fetch('--quiet', '--tags', 'origin')
+    missing = {r['tag_name'] for r in selected if not _has_notes(r['body'] or '')}
+    if missing: await g.fetch('--quiet', '--tags', 'origin')
     links, evidence = [], []
     for r in selected:
         tag, body = r['tag_name'], r['body'] or ''
         links.append(f'[{tag}]({r["html_url"]}) ({r["published_at"][:10]})')
-        if not _has_notes(body):
+        if tag in missing:
             head = await g.rev_parse(f'refs/tags/{tag}^{{commit}}')
             try:
                 base = await g.describe('--tags', '--abbrev=0', f'--exclude={tag}',
@@ -67,21 +67,7 @@ async def _release_context(g, releases, since, until):
         evidence.append(f'Release {tag}:\n{body}')
     return ', '.join(links), '\n\n'.join(evidence)
 
-async def _repo_news(entry, saved, since, until, commits, model, max_chars):
-    repo, path = entry
-    key = repo.casefold()
-    if key in saved: since = _date(saved[key])
-    owner, name = repo_details(repo)
-    api, g = GhApi(owner=owner, repo=name), Git(path, sync=False, raise_exc=True)
-    if commits:
-        branch = await api.default_branch()
-        ref = f'refs/remotes/origin/{branch}'
-        await g.fetch('--quiet', 'origin', f'+refs/heads/{branch}:{ref}')
-        info, evidence = await _commit_context(g, ref, since, until)
-    else:
-        releases = [r async for page in paged(api.repos.list_releases, per_page=100) for r in page]
-        info, evidence = await _release_context(g, releases, since, until)
-    if not evidence: return ''
+async def _summarize(repo, evidence, model, max_chars):
     if len(evidence) > max_chars:
         raise ValueError(f'{len(evidence):,} input characters exceeds --max-chars {max_chars:,}; narrow the date window or use Git attributes')
     from aidialog.msg_parts import Text, mk_msg
@@ -90,10 +76,27 @@ async def _repo_news(entry, saved, since, until, commits, model, max_chars):
     if res.finish_reason in ('length', 'max_tokens'): raise ValueError('Summary exceeded the output token limit')
     summary = '\n'.join(p.text for p in res.message.content if isinstance(p, Text)).strip()
     if not summary: raise ValueError('Model returned no summary')
-    return f'## {name}\n\n{info}\n\n{summary}\n'
+    return summary
 
-def _save_checkpoint(path, state):
-    with atomic_save(path, mode='w') as f: json.dump(state, f, indent=2)
+async def _report_news(entries, results, saved, timestamp):
+    "Print results as they arrive and return whether any repo failed. With `saved`, advance successful repos, even those with no news."
+    from rich.console import Console
+    from rich.markdown import Markdown
+    console, shown, failed = Console(), False, False
+    with Console(stderr=True).status('Checking workspace news...'):
+        async for i, result in results:
+            repo = entries[i][0]
+            if isinstance(result, Exception):
+                print(f'{repo}: ERROR {result}', file=sys.stderr)
+                failed = True
+                continue
+            if result:
+                if console.is_terminal: console.print(Markdown(result))
+                else: print(result, flush=True)
+                shown = True
+            if saved is not None: saved[repo.casefold()] = timestamp
+    if not shown and not failed: print('No news in this period.', flush=True)
+    return failed
 
 @call_parse(pos=['project'])
 async def ws_news(
@@ -111,40 +114,40 @@ async def ws_news(
 ):
     "Summarize workspace news as terminal Markdown, or raw Markdown when redirected."
     from fastllm.types import sonn
-    from rich.console import Console
-    from rich.markdown import Markdown
-    model = model or sonn
     if since_last and (since or until): raise SystemExit('--since-last cannot be combined with --since or --until')
     if days <= 0 or workers <= 0 or max_chars <= 0: raise SystemExit('--days, --workers and --max-chars must be positive')
-    started = datetime.now(timezone.utc)
-    end = _date(until) if until else started
+    end = _date(until) if until else datetime.now(timezone.utc)
     start = _date(since) if since else end - timedelta(days=days)
     if start >= end: raise SystemExit('--since must precede --until')
     ws = Workspace(workspace, repos_file)
-    entries = list(ws.repos.items())
-    if project: entries = [e for e in entries if project.casefold() in (e[0].casefold(), e[0].split('/')[-1].casefold())]
+    entries = ws.match_repos(project) if project else list(ws.repos.items())
     if not entries: raise SystemExit('No matching workspace repos')
-    state, checkpoint = {}, None
-    mode = 'commits' if commits else 'releases'
+    saved = {}
     if since_last:
         checkpoint = ws.root/Git(ws.root, raise_exc=True).rev_parse('--git-path', 'fastws-news.json')
-        if checkpoint.exists(): state = json.loads(checkpoint.read_text())
-    saved = state.setdefault(mode, {})
+        state = json.loads(checkpoint.read_text()) if checkpoint.exists() else {}
+        saved = state.setdefault('commits' if commits else 'releases', {})
 
-    console, shown, failed = Console(), False, False
-    with Console(stderr=True).status('Checking workspace news...'):
-        results = parallel_async_gen(_repo_news, entries, saved, start, end, commits, model, max_chars, n_workers=workers, return_exceptions=True)
-        async for i, result in results:
-            repo = entries[i][0]
-            if isinstance(result, Exception):
-                print(f'{repo}: ERROR {result}', file=sys.stderr)
-                failed = True
-                continue
-            if result:
-                if console.is_terminal: console.print(Markdown(result))
-                else: print(result, flush=True)
-                shown = True
-            saved[repo.casefold()] = started.isoformat()
-    if not shown and not failed: print('No news in this period.', flush=True)
-    if checkpoint: _save_checkpoint(checkpoint, state)
+    async def news(entry):
+        repo, path = entry
+        key = repo.casefold()
+        since = _date(saved[key]) if key in saved else start
+        owner, name = repo_details(repo)
+        api, g = GhApi(owner=owner, repo=name), Git(path, sync=False, raise_exc=True)
+        if commits:
+            branch = await api.default_branch()
+            ref = f'refs/remotes/origin/{branch}'
+            await g.fetch('--quiet', 'origin', f'+refs/heads/{branch}:{ref}')
+            info, evidence = await _commit_context(g, ref, since, end)
+        else:
+            releases = [r async for page in paged(api.repos.list_releases, per_page=100) for r in page]
+            info, evidence = await _release_context(g, releases, since, end)
+        if not evidence: return ''
+        summary = await _summarize(repo, evidence, model or sonn, max_chars)
+        return f'## {name}\n\n{info}\n\n{summary}\n'
+
+    results = parallel_async_gen(news, entries, n_workers=workers, return_exceptions=True)
+    failed = await _report_news(entries, results, saved if since_last else None, end.isoformat())
+    if since_last:
+        with atomic_save(checkpoint, mode='w') as f: json.dump(state, f, indent=2)
     if failed: raise SystemExit(1)

@@ -68,8 +68,6 @@ def _repo_dir(repo: str) -> str: return repo.split("/")[-1]
 
 def _repo_key(repo: str) -> str: return repo.strip().rstrip("/").removesuffix(".git").casefold()
 
-def _pkg_key(name: str) -> str: return canonicalize_name(name)
-
 def _toml_table(doc, *keys):
     for k in keys: doc = doc.setdefault(k, {})
     return doc
@@ -139,6 +137,11 @@ class Workspace:
     @cached_property
     def repos(self) -> dict[str, Path]: return {repo:d for repo,d,_ in self.entries}
 
+    def match_repos(self, project):
+        "Listed (owner/repo, path) pairs matching a repository name or owner/repo."
+        key = _repo_key(project)
+        return [(r,d) for r,d in self.repos.items() if key in (_repo_key(r), _repo_dir(r).casefold())]
+
     @cached_property
     def members(self):
         "Python projects from the lists and JS and WASM packages including unlisted workspace directories."
@@ -148,36 +151,38 @@ class Workspace:
         projects = [p for p in listed.values() if p and p.name]
 
         def ok(d):
-            return (not d.name.startswith((".", "_")) and d.name != "node_modules"
-                and not any(_matches_ws(_rel_ws_path(root, d), e) for e in exclude))
+            if d.name.startswith((".", "_")) or d.name == "node_modules": return False
+            if not exclude: return True
+            rel = _rel_ws_path(root, d)
+            return not any(_matches_ws(rel, e) for e in exclude)
 
         local = _project_dirs(root, exclude=exclude)
         repos = dict.fromkeys(d.resolve() for d in [*local, *listed] if d.is_dir() and ok(d))
         js_config = _JsConfig(root)
-        roots = [d for d in local if (d/"package.json").is_file()]
-        roots += _project_dirs(root, "package.json", js_config.patterns)
-        roots += [d for d in listed if (d/"package.json").is_file()]
+        roots = [*local, *_project_dirs(root, members=js_config.patterns), *listed]
         npm, members = {}, []
         for d in dict.fromkeys(roots):
-            if not ok(d): continue
-            data = json.loads((d/"package.json").read_text())
-            npm[d.resolve()] = data
-            members += [d] + _project_dirs(d, "package.json", _workspace_patterns(data, d/"package.json"))
+            path = d/"package.json"
+            if not path.is_file() or not ok(d): continue
+            npm[d.resolve()] = data = json.loads(path.read_text())
+            members.append(d)
+            members += _project_dirs(d, "package.json", _workspace_patterns(data, path))
 
         wasm, nested, superseded = {}, {}, set()
         for d in repos:
             p = listed[d] if d in listed else _project(d)
             if p is None: continue
             cfg = _fastws_cfg(d, p)
-            if spec := _wasm_package_spec(d, cfg): wasm[p] = spec
+            if spec := _wasm_package_spec(d, cfg, npm): wasm[p] = spec
             if not (d/"pyproject.toml").is_file(): continue
             if paths := _js_package_specs(d, cfg):
                 nested[d] = paths
                 members += paths
             if spec:
-                if npm.get(d, {}).get("name") == spec[0]: superseded.add(spec[1])
-                else: members.append(spec[1])
-        js = list(dict.fromkeys(d.resolve() for d in members if ok(d) and d.resolve() not in superseded))
+                if spec.link != spec.pack: superseded.add(spec.pack)
+                else: members.append(spec.link)
+        js_paths = dict.fromkeys(d.resolve() for d in members if ok(d))
+        js = [d for d in js_paths if d not in superseded]
         return AttrDict(projects=projects, js=js, wasm=wasm, nested=nested, npm=npm, js_config=js_config)
 
 def _add_repo(ws, repo: str, location, extras) -> bool:
@@ -302,6 +307,9 @@ def _prepend_path(env: dict, *dirs: Path):
     add = [str(d) for d in dirs if d.is_dir() and str(d) not in cur]
     if add: env["PATH"] = os.pathsep.join(add + cur)
 
+_RUST_SHIMS = ("rustc", "cargo")
+_VP_SHIMS = ("node", "pnpm")
+
 def _unmanaged(manager, tools, which=shutil.which):
     for tool in tools:
         path = which(tool)
@@ -321,35 +329,34 @@ def _setup_tools(ws: Workspace, env: dict) -> list[str]:
     actions = []
     has_rust = bool(_crate_dirs(ws.root))
     members = ws.members
-    if (has_rust or members.wasm) and not which("rustup") and (members.wasm or not which("cargo")):
+    if (members.wasm or (has_rust and not which("cargo"))) and not which("rustup"):
         if os.name == "nt": raise SystemExit("Install rustup from https://rustup.rs, then rerun ws-setup.")
         install("https://sh.rustup.rs", "sh", "-s", "--", "-y", "--default-toolchain", "stable")
         _prepend_path(env, Path(env.get("CARGO_HOME", Path.home()/".cargo"))/"bin")
         actions.append("installed rustup (stable)")
     if members.wasm and (rustup := which("rustup")):
-        for tool, path in _unmanaged(rustup, ("rustc", "cargo"), which):
+        for tool, path in _unmanaged(rustup, _RUST_SHIMS, which):
             print(f"⚠️  {tool} resolves to {path or 'nothing'} rather than rustup; put $HOME/.cargo/bin first on PATH.")
         if not _wasm_installed(rustup, env):
             run([rustup, "target", "add", "wasm32-unknown-unknown"])
             actions.append("added wasm32-unknown-unknown target")
-    if has_rust:
-        if not which("sccache"):
-            if cargo := which("cargo"):
-                run([cargo, "install", "sccache", "--locked"])
-                actions.append("installed sccache")
-            else: print("⚠️  cargo not found; install Rust first, then rerun ws-setup to install sccache.")
-        if _CargoConfig(ws).sync_wrapper(env): actions.append("configured sccache")
-    if members.js:
-        if not which("vp"):
-            if os.name == "nt": raise SystemExit("Install Vite+ from https://viteplus.dev, then rerun ws-setup.")
-            install("https://vite.plus", "bash")
-            _prepend_path(env, Path.home()/".vite-plus/bin", Path.home()/".local/bin")
-            actions.append("installed Vite+ (vp)")
-        if (vp := which("vp")) and any(_unmanaged(vp, ("node", "pnpm"), which)):
-            run([vp, "env", "on"])
-            actions.append("enabled Vite+ managed shims")
-            for tool, path in _unmanaged(vp, ("node", "pnpm"), which):
-                print(f"⚠️  {tool} still resolves to {path or 'nothing'} rather than vp; put Vite+'s bin dir first on PATH (e.g. ~/.config/vite-plus/env).")
+    if has_rust and not which("sccache"):
+        if cargo := which("cargo"):
+            run([cargo, "install", "sccache", "--locked"])
+            actions.append("installed sccache")
+        else: print("⚠️  cargo not found; install Rust first, then rerun ws-setup to install sccache.")
+    if has_rust and _CargoConfig(ws).sync_wrapper(env): actions.append("configured sccache")
+    if not members.js: return actions
+    if not which("vp"):
+        if os.name == "nt": raise SystemExit("Install Vite+ from https://viteplus.dev, then rerun ws-setup.")
+        install("https://vite.plus", "bash")
+        _prepend_path(env, Path.home()/".vite-plus/bin", Path.home()/".local/bin")
+        actions.append("installed Vite+ (vp)")
+    if (vp := which("vp")) and any(_unmanaged(vp, _VP_SHIMS, which)):
+        run([vp, "env", "on"])
+        actions.append("enabled Vite+ managed shims")
+        for tool, path in _unmanaged(vp, _VP_SHIMS, which):
+            print(f"⚠️  {tool} still resolves to {path or 'nothing'} rather than vp; put Vite+'s bin dir first on PATH (e.g. ~/.config/vite-plus/env).")
     return actions
 
 """## Setup, cloning, and status"""
@@ -558,7 +565,7 @@ def _src_mtime(d: Path) -> float:
 def _sdists_by_pkg(out: Path) -> dict[str, list[Path]]:
     "Existing sdists in `out`, grouped by normalized package name"
     res = {}
-    for p in out.glob("*.tar.gz"): res.setdefault(_pkg_key(p.name.removesuffix(".tar.gz").rsplit("-", 1)[0]), []).append(p)
+    for p in out.glob("*.tar.gz"): res.setdefault(canonicalize_name(p.name.removesuffix(".tar.gz").rsplit("-", 1)[0]), []).append(p)
     return res
 
 def _npm_dists_by_pkg(out: Path) -> dict[str, list[Path]]:
@@ -572,7 +579,7 @@ def _npm_dists_by_pkg(out: Path) -> dict[str, list[Path]]:
 class _Artifact:
     def __init__(self, name, path, existing, npm=False):
         self.name, self.path, self.npm = name, path, npm
-        self.previous = existing.get(name if npm else _pkg_key(name), ())
+        self.previous = existing.get(name if npm else canonicalize_name(name), ())
 
     def stale(self, mtimes, inputs):
         if not self.previous: return True
@@ -600,21 +607,33 @@ def _dependency_dirs(start: Path, graph: dict) -> set[Path]:
     return seen
 
 def _build_selection(members, project: str|None):
-    "Python projects, JS metadata and JS dependency graph for the selected mixed-language closure."
+    "Return the selected Python projects and JS packages, plus the workspace JS dependency graph."
     py = members.projects
     packages, js_graph = _js_graph(members)
     if project is None: return py, packages, js_graph
-    graph = {d: set(deps) for d,deps in js_graph.items()}
-    names = {_pkg_key(p.name): p.root for p in py}
+    matches = {d for d,p in packages.items() if p.get('name') == project}
+    target, names = canonicalize_name(project), {}
     for p in py:
-        deps = graph.setdefault(p.root, set())
-        deps.update(names[key] for dep in p.dependencies if (key := _pkg_key(dep_key(dep))) in names)
-        deps.update(j for j in members.nested.get(p.root, ()) if j in packages)
-    matches = {p.root for p in py if _pkg_key(p.name) == _pkg_key(project)} | {d for d,p in packages.items() if p.get('name') == project}
+        key = canonicalize_name(p.name)
+        names[key] = p.root
+        if key == target: matches.add(p.root)
     if not matches: raise SystemExit(f'No workspace project named {project}')
     if len(matches) > 1: raise SystemExit(f'Ambiguous workspace project {project}: {", ".join(map(str, sorted(matches)))}')
+    graph = js_graph.copy()
+    for p in py:
+        deps = {names[key] for dep in p.dependencies if (key := canonicalize_name(dep_key(dep))) in names}
+        deps.update(j for j in members.nested.get(p.root, ()) if j in packages)
+        graph[p.root] = deps.union(js_graph.get(p.root, ()))
     dirs = _dependency_dirs(matches.pop(), graph)
-    return [p for p in py if p.root in dirs], {d: p for d,p in packages.items() if d in dirs}, {d: deps for d,deps in js_graph.items() if d in dirs}
+    return [p for p in py if p.root in dirs], {d: p for d,p in packages.items() if d in dirs}, js_graph
+
+def _build_inputs(py, nested, build_dirs, js_graph):
+    "Local JS inputs to generated assets, including nested packages shipped in Python sdists."
+    inputs = {d: _dependency_dirs(d, js_graph) for d in build_dirs}
+    for p in py:
+        for d in nested.get(p.root, ()):
+            if d in inputs: inputs.setdefault(p.root, {p.root}).update(inputs[d])
+    return inputs
 
 @contextmanager
 def _cli_errors():
@@ -669,26 +688,25 @@ def ws_build(
     out_path = root/out
     out_path.mkdir(parents=True, exist_ok=True)
     py, packages, js_graph = _build_selection(members, project)
-    selected_wasm = {p: (name, pkg_dir) for p, (name, pkg_dir) in members.wasm.items()
-        if pkg_dir in packages or (p.root in packages and packages[p.root].get('name') == name)}
-    wasm_owner = {pkg_dir: p.root for p, (_, pkg_dir) in selected_wasm.items()}
+    selected_wasm = {p:w for p,w in members.wasm.items() if w.link in packages}
+    wasm_owner = {w.pack:p.root for p,w in selected_wasm.items()}
     sdists, tarballs = _sdists_by_pkg(out_path), _npm_dists_by_pkg(out_path)
     if selected_wasm:
         _check_wasm_toolchain()
         with _cli_errors(): _build_native_and_wasm(_native_projects(selected_wasm), selected_wasm, workers)
-    for pkg_dir in wasm_owner: packages[pkg_dir] = (pkg_dir/'package.json').read_json()
+    npm = dict(packages)
+    for w in selected_wasm.values():
+        del npm[w.link]
+        npm[w.pack] = (w.pack/'package.json').read_json()
     artifacts = [_Artifact(p.name, p.root, sdists) for p in py]
-    artifacts += [_Artifact(p['name'], d, tarballs, npm=True) for d,p in packages.items() if p.get('name') and p.get('version') and not p.get('private')]
-    build_dirs = [d for d in js_graph if packages[d].get('scripts', {}).get('build')]
-    inputs = {d: _dependency_dirs(d, js_graph) for d in build_dirs}
-    for p in py:
-        for d in members.nested.get(p.root, ()):
-            if d in inputs: inputs.setdefault(p.root, {p.root}).update(inputs[d])
-    dirs = set(packages) | set(wasm_owner.values()) | {p.root for p in py}
+    artifacts += [_Artifact(p['name'], d, tarballs, npm=True) for d,p in npm.items() if p.get('name') and p.get('version') and not p.get('private')]
+    build_dirs = [d for d,p in packages.items() if npm.get(d, p).get('scripts', {}).get('build')]
+    inputs = _build_inputs(py, members.nested, build_dirs, js_graph)
+    dirs = set(npm) | set(wasm_owner.values()) | {p.root for p in py}
     lock = root/'pnpm-lock.yaml'
 
     def stale():
-        if force: return artifacts
+        if force or not any(a.previous for a in artifacts): return artifacts
         mtimes = {d: _src_mtime(d) for d in dirs}
         for pkg, owner in wasm_owner.items(): mtimes[pkg] = mtimes[owner] = max(mtimes[pkg], mtimes[owner])
         lock_mtime = lock.stat().st_mtime if lock.exists() else 0
@@ -696,11 +714,10 @@ def ws_build(
         return [a for a in artifacts if a.stale(mtimes, inputs)]
 
     todo = stale()
+    if todo and (build_dirs or any(a.npm for a in todo)): _check_vp()
     if todo and build_dirs:
-        _check_vp()
         with _cli_errors(): _build_js(root, workers, dirs=build_dirs if project else None)
         todo = stale()
-    elif any(a.npm for a in todo): _check_vp()
 
     failed = 0
     with ThreadPoolExecutor(max_workers=workers) as ex:
@@ -713,13 +730,11 @@ def ws_build(
     if failed: raise SystemExit(1)
     print(out_path)
 
-def _upgrade_stamp(root: Path, name: str) -> Path:
-    "Stamp whose mtime records the last dependency upgrade; kept inside .git (never tracked) when the root is a git repo."
+def _upgrade_stamp(root: Path, name: str, days: int, force: bool) -> Path|None:
+    "Return the stamp to touch after upgrading, or None if no upgrade is due. Keep stamps in `.git` when available so Git never tracks them."
     gitdir = root/".git"
-    return gitdir/name if gitdir.is_dir() else root/f".{name}"
-
-def _should_upgrade(stamp: Path, days: int) -> bool:
-    return not stamp.exists() or time.time() - stamp.stat().st_mtime > days*86400
+    stamp = gitdir/name if gitdir.is_dir() else root/f".{name}"
+    if force or not stamp.exists() or time.time() - stamp.stat().st_mtime > days*86400: return stamp
 
 def _crate_dirs(root: Path) -> list[Path]:
     "Root dirs containing a Cargo.toml: the crate view of the workspace, independent of uv membership"
@@ -732,15 +747,16 @@ def _read_manifests(dirs):
         except tomllib.TOMLDecodeError: continue
     return manifests
 
-def _registry_requirements_from(manifests) -> set[str]:
-    "Packages that any parsed Cargo manifest requires from crates.io: a version with no `path`, `git`, `registry` or `workspace` key."
-    return {spec.get("package", name) if isinstance(spec, dict) else name
-        for data in manifests for deps in _cargo_dep_tables(data, every=True)
-        for name, spec in deps.items() if isinstance(spec, str) or isinstance(spec, dict) and not {"path", "git", "registry", "workspace"} & spec.keys()}
-
-def _entry_changes(current, new):
-    "Added and removed keys, in the order supplied."
-    return [k for k in new if k not in current], [k for k in current if k not in new]
+def _cargo_deps(manifests, every=False):
+    "Yield crate names and specs from regular and build dependencies, including target tables. Add dev and workspace dependencies with `every=True`."
+    names = ("dependencies", "build-dependencies", "dev-dependencies")[:3 if every else 2]
+    for data in manifests:
+        tables = [section.get(key, {}) for section in (data, *data.get("target", {}).values()) for key in names]
+        if every: tables.append(data.get("workspace", {}).get("dependencies", {}))
+        for deps in tables:
+            for name, spec in deps.items():
+                if isinstance(spec, str): yield name, {"version": spec}
+                elif isinstance(spec, dict): yield spec.get("package", name), spec
 
 def _sccache_disk_dir() -> Path: return Path(d).expanduser() if (d := os.environ.get("SCCACHE_DIR")) else xdg_cache_home()/"sccache"
 
@@ -803,19 +819,15 @@ class _CargoConfig:
         return isinstance(spec, dict) and (p := spec.get("path")) and (self.dir/Path(p).expanduser()).resolve().is_relative_to(self.root)
 
     def _desired_patches(self):
-        "Include nested member requirements for crates.io, but only root manifests for git dependencies."
+        "Patch crates.io dependencies in roots and nested members unless they specify a path, Git source, alternate registry or workspace inheritance. Only root manifests supply Git patches."
         roots = _read_manifests(self.crates)
         members = (m for d,data in roots.items() for m in _project_dirs(d, "Cargo.toml", data.get("workspace", {}).get("members", [])) if m not in roots)
         manifests = roots | _read_manifests(members)
         crates = {pkg["name"]:d for d,data in manifests.items() if "name" in (pkg := data.get("package", {}))}
-        for name in _registry_requirements_from(manifests.values()):
-            if path := crates.get(name): yield "crates-io", name, path
-        for data in roots.values():
-            for deps in _cargo_dep_tables(data):
-                for name, spec in deps.items():
-                    if not isinstance(spec, dict) or not (url := spec.get("git")): continue
-                    pkg = spec.get("package", name)
-                    if path := crates.get(pkg): yield url, pkg, path
+        for name, spec in _cargo_deps(manifests.values(), every=True):
+            if name in crates and not {"path", "git", "registry", "workspace"} & spec.keys(): yield "crates-io", name, crates[name]
+        for name, spec in _cargo_deps(roots.values()):
+            if name in crates and (url := spec.get("git")): yield url, name, crates[name]
 
     def _patches(self):
         "Keep patches outside the workspace, even if a local crate has the same name."
@@ -849,7 +861,7 @@ class _CargoConfig:
         path_env = (env or os.environ).get("PATH")
         if not (sccache := shutil.which("sccache", path=path_env)):
             print("⚠️  sccache not found; Rust builds won't use compiler caching. Run ws-setup to install it.")
-        if current and current not in {str(p) for p in (self.script, *legacy)} and Path(current).name.lower() not in ("sccache", "sccache.exe"): return False
+        if current and current not in map(str, legacy) and Path(current).name.lower() not in ("sccache", "sccache.exe"): return False
         for p in legacy: p.unlink(missing_ok=True)
         if not sccache:
             if current: del self.doc["build"]["rustc-wrapper"]
@@ -861,9 +873,11 @@ class _CargoConfig:
             wrapper = sccache
         else:
             lines = ["#!/bin/sh", f"export SCCACHE_CONF={shlex.quote(str(self.conf))}"]
+            cmd = f'{shlex.quote(sccache)} "$@"'
             if self.ws.config.get("timing-lock") and shutil.which("flock", path=path_env):
-                lines += ["flock -s /tmp/aai-ws-timing.gate true", f'exec flock -s /tmp/aai-ws-timing.lock {shlex.quote(sccache)} "$@"']
-            else: lines.append(f'exec {shlex.quote(sccache)} "$@"')
+                lines.append("flock -s /tmp/aai-ws-timing.gate true")
+                cmd = f"flock -s /tmp/aai-ws-timing.lock {cmd}"
+            lines.append(f"exec {cmd}")
             if write_if_changed(self.script, "\n".join(lines) + "\n"):
                 self.script.chmod(0o755)
                 changed = True
@@ -871,14 +885,6 @@ class _CargoConfig:
         if current == wrapper: return changed
         _toml_table(self.doc, "build")["rustc-wrapper"] = wrapper
         return True
-
-def _cargo_dep_tables(data, every=False):
-    "A manifest's dependency and build-dependency tables, top-level and per target; with `every`, its dev-dependency tables and `[workspace.dependencies]` too"
-    names = ("dependencies", "build-dependencies", "dev-dependencies")[:3 if every else 2]
-    for name in names: yield data.get(name, {})
-    for target in data.get("target", {}).values():
-        for name in names: yield target.get(name, {})
-    if every: yield data.get("workspace", {}).get("dependencies", {})
 
 def _rustup_update(root: Path):
     "Update the stable Rust toolchain when rustup is installed, and no root toolchain pin exists."
@@ -912,22 +918,22 @@ def _yaml_load(path: Path):
     if data is not None and not isinstance(data, dict): raise SystemExit(f"{path}: expected a YAML mapping.")
     return text, data or {}
 
-def _merge_shared(data: dict, shared: dict) -> dict:
+def _merge_shared(data: dict, shared: dict):
     for k,v in shared.items(): data[k] = data[k] | v if isinstance(v, dict) and isinstance(data.get(k), dict) else v
-    return data
 
 def _rel_ws_path(root: Path, d: Path) -> str: return Path(os.path.relpath(d.resolve(), root.resolve())).as_posix()
 
 def _native_projects(projects):
     return [p for p in projects if p.is_native]
 
-def _wasm_package_spec(d: Path, cfg) -> tuple[str, Path] | None:
-    "Static `(npm_name, output_dir)` from `[tool.fastws].wasm-package`, or None."
+def _wasm_package_spec(d, cfg, npm):
+    "Use the source checkout as the pnpm link when it exports the generated package under the same name."
     spec = cfg.get("wasm-package")
     if spec is None: return None
     if not isinstance(spec, dict) or not isinstance(spec.get("name"), str) or not spec["name"] or not isinstance(spec.get("path"), str) or not spec["path"]:
         raise SystemExit(f"{d/'pyproject.toml'}: `[tool.fastws].wasm-package` requires non-empty `name` and `path` strings.")
-    return spec["name"], (d/spec["path"]).resolve()
+    name, pack = spec["name"], (d/spec["path"]).resolve()
+    return AttrDict(name=name, pack=pack, link=d if npm.get(d, {}).get("name")==name else pack)
 
 def _js_package_specs(d: Path, cfg) -> list[Path]:
     "Explicit nested JS package dirs from `[tool.fastws].js-packages`."
@@ -944,35 +950,38 @@ _VP_AGE_EXCLUDES = (
     ("tsrs", ("tsrs", "@tsrs/*")),
 )
 
+def _vp_overrides(data, shared, toolchain):
+    "Use Vite+ versions for Vite and Vitest unless a shared override names the package explicitly."
+    shared_ov = shared["overrides"] if isinstance(shared.get("overrides"), dict) else {}
+    ov = dict(data.get("overrides") or {})
+    for name,key in (("vite","vite-plus-core"), ("vitest","vitest")):
+        if not (version := toolchain.get(key)): continue
+        ov.pop(name, None)
+        wildcard = f"{name}@*"
+        if name in shared_ov: ov.pop(wildcard, None)
+        else: ov[wildcard] = f"npm:@voidzero-dev/vite-plus-core@{version}" if name=="vite" else version
+    if ov or "overrides" in data: data["overrides"] = ov
+
 def merge_pnpm_workspace(data: dict, member_rels: list[str], root: Path, shared: dict = None,
     toolchain: dict[str, str] = None) -> tuple[dict, list[str], list[str]]:
     "Merge workspace packages, Vite+ toolchain overrides, and shared pnpm-workspace settings; return `(updated, added, removed)`."
     data = dict(data)
-    cur = list(data.get("packages") or [])
+    cur = dict.fromkeys(data.get("packages") or [])
     data.setdefault("linkWorkspacePackages", "deep")
     data.setdefault("preferWorkspacePackages", True)
     data.setdefault("minimumReleaseAge", 1440)
     shared = shared or {}
-    shared_ov = shared.get("overrides") if isinstance(shared.get("overrides"), dict) else {}
-    if toolchain:
-        ov = dict(data.get("overrides") or {})
-        for name,key in (("vite","vite-plus-core"), ("vitest","vitest")):
-            if not (version := toolchain.get(key)): continue
-            ov.pop(name, None)
-            wildcard = f"{name}@*"
-            if name in shared_ov: ov.pop(wildcard, None)
-            else: ov[wildcard] = f"npm:@voidzero-dev/vite-plus-core@{version}" if name=="vite" else version
-        if ov or "overrides" in data: data["overrides"] = ov
-    if shared: _merge_shared(data, shared)
+    if toolchain: _vp_overrides(data, shared, toolchain)
+    _merge_shared(data, shared)
     if toolchain and data.get("minimumReleaseAge"):
         ex = [p for k, pats in _VP_AGE_EXCLUDES if toolchain.get(k) for p in pats]
-        if toolchain.get("vite-plus-core") and "@voidzero-dev/vite-plus-*" not in ex: ex.append("@voidzero-dev/vite-plus-core")
+        if toolchain.get("vite-plus-core") and not toolchain.get("vite-plus"): ex.append("@voidzero-dev/vite-plus-core")
         if ex: data["minimumReleaseAgeExclude"] = ex + [e for e in (data.get("minimumReleaseAgeExclude") or []) if e not in ex]
-    cur_after = list(data.get("packages") or [])
-    kept = [e for e in cur_after if any(c in e for c in "*?[") or not (root/e).resolve().is_relative_to(root.resolve())]
-    new = kept + [e for e in member_rels if e not in kept]
-    data["packages"] = new
-    return data, *_entry_changes(cur, new)
+    root = root.resolve()
+    kept = [e for e in data.get("packages") or [] if any(c in e for c in "*?[") or not (root/e).resolve().is_relative_to(root)]
+    new = dict.fromkeys([*kept, *member_rels])
+    data["packages"] = list(new)
+    return data, [k for k in new if k not in cur], [k for k in cur if k not in new]
 
 def merge_ws_package_json(data: dict, shared: dict = None, toolchain: dict[str, str] = None) -> dict:
     "Merge root `package.json` settings with Vite+ version and optional shared overrides."
@@ -1010,7 +1019,7 @@ class _JsConfig:
 
 def _js_graph(members):
     "Package manifests and local build dependencies, keyed by package directory."
-    wasm_by_dir = {pkg_dir: name for name, pkg_dir in members.wasm.values()}
+    wasm_by_dir = {w.link: w.name for w in members.wasm.values()}
     packages = {}
     for d in members.js:
         if d in members.npm: packages[d] = members.npm[d]
@@ -1025,7 +1034,7 @@ def _check_wasm_toolchain():
     "Require rustup's compiler proxies and the `wasm32-unknown-unknown` target."
     if not (rustup := shutil.which("rustup")):
         raise SystemExit("Rust-backed WebAssembly builds require rustup. Run ws-setup to install it.")
-    for tool, path in _unmanaged(rustup, ("rustc", "cargo")):
+    for tool, path in _unmanaged(rustup, _RUST_SHIMS):
         raise SystemExit(f"""Rust-backed WebAssembly builds require rustup-managed Rust, but {tool} resolves to {path or 'nothing'}. Put rustup's bin directory first on PATH after Homebrew or other toolchain setup in your shell profile (normally: export PATH="$HOME/.cargo/bin:$PATH"; use $CARGO_HOME/bin when customized). Homebrew Rust can remain installed. Open a new shell and rerun ws-sync.""")
     if not _wasm_installed(rustup):
         raise SystemExit("WebAssembly builds require the wasm32-unknown-unknown Rust target. Run ws-setup to install it.")
@@ -1033,12 +1042,11 @@ def _check_wasm_toolchain():
 def _check_vp():
     "Require Vite+ (`vp`) and its managed `node` and `pnpm` shims on PATH."
     if not (vp := shutil.which("vp")): raise SystemExit("JavaScript workspaces require Vite+ (vp). Run ws-setup to install it.")
-    for tool, path in _unmanaged(vp, ("node", "pnpm")):
+    for tool, path in _unmanaged(vp, _VP_SHIMS):
         raise SystemExit(f"JavaScript workspaces require Vite+-managed {tool}, but {tool} resolves to {path or 'nothing'}. Run ws-setup to enable Vite+ managed shims, and put Vite+'s bin directory first on PATH (normally via `~/.config/vite-plus/env`), then open a new shell and rerun ws-sync.")
 
 def _vp_toolchain() -> dict[str, str]:
     "Versions of `vite-plus`, `vite-plus-core`, and `vitest` from the global `vp` CLI."
-    if not shutil.which("vp"): return {}
     raw = subprocess.run(["vp", "toolchain", "--json", "-g"], capture_output=True, text=True, check=True).stdout
     return {n["id"]: n["version"] for n in json.loads(raw).get("nodes", []) if "id" in n and "version" in n}
 
@@ -1057,15 +1065,17 @@ def _build_wasm(repo: Path, env: dict|None):
     subprocess.run(cmd, cwd=repo, env=cmd_env, check=True)
 
 def _build_native_and_wasm(native: list[Project], wasm_pkgs, workers: int, *, env_fn=None):
-    "Build native Rust/Python projects and wasm packages concurrently, then run post-develop hooks and refresh wasm assets."
+    "Build native and WASM projects in parallel, deferring WASM packages that need generated assets."
     if not native and not wasm_pkgs: return
     envs = {p: env_fn(p.root) for p in {*wasm_pkgs, *native}} if env_fn else {}
-    jobs = [partial(_build_wasm, p.root, env=envs.get(p)) for p in wasm_pkgs]
-    jobs.extend(partial(p.develop, env=envs.get(p), post=False) for p in native)
-    with ThreadPoolExecutor(max_workers=workers) as ex: list(ex.map(lambda fn: fn(), jobs))
-    refresh = [p for p in native if p.post_develop(env=envs.get(p)) and p in wasm_pkgs]
-    if refresh:
-        with ThreadPoolExecutor(max_workers=workers) as ex: list(ex.map(lambda p: _build_wasm(p.root, env=envs.get(p)), refresh))
+    deferred, ready = partition(wasm_pkgs, lambda p: p in native and bool(p.generator))
+    def wasm(p): _build_wasm(p.root, env=envs.get(p))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        jobs = [ex.submit(wasm, p) for p in ready]
+        jobs.extend(ex.submit(p.develop, env=envs.get(p), post=False) for p in native)
+        for job in jobs: job.result()
+        for p in native: p.post_develop(env=envs.get(p))
+        list(ex.map(wasm, deferred))
 
 def _run_quiet(cmd: list[str], cwd: Path):
     "Run `cmd`, hiding routine output on success and printing captured output to stderr on failure."
@@ -1076,19 +1086,43 @@ def _run_quiet(cmd: list[str], cwd: Path):
 
 def _build_js(root: Path, build_workers: int, *, dirs: list[Path] = None):
     "Run workspace JavaScript `build` scripts in topological order via pnpm."
-    if dirs is not None:
-        if not dirs: return
-        filters = [arg for d in dirs for arg in ("--filter", f"{{{_rel_ws_path(root, d)}}}...")]
-        cmd = ["pnpm", *filters, "--if-present", f"--workspace-concurrency={build_workers}", "run", "build"]
-    else: cmd = ["pnpm", "-r", "--if-present", f"--workspace-concurrency={build_workers}", "run", "build"]
-    _run_quiet(cmd, root)
-
-def _sync_js(root: Path, build_workers: int):
-    "Install the workspace with Vite+ and run topological JavaScript builds."
-    _run_quiet(["vp", "install"], root)
-    _build_js(root, build_workers)
+    selection = ["-r"] if dirs is None else [arg for d in dirs for arg in ("--filter", f"{{{_rel_ws_path(root, d)}}}...")]
+    _run_quiet(["pnpm", *selection, "--if-present", f"--workspace-concurrency={build_workers}", "run", "build"], root)
 
 """## Syncing and membership"""
+
+def _report_changes(label, added, removed):
+    if added: print(f"{label} added: {', '.join(added)}")
+    if removed: print(f"{label} removed: {', '.join(removed)}")
+
+def _sync_projects(ws, workers, upgrade, build_workers):
+    "Build native and WASM dependencies before Vite+ installs and builds the JS workspace. Build binary-only projects that package JS last."
+    root, members = ws.root, ws.members
+    projects, js, wasm = members.projects, members.js, members.wasm
+    cargo = _CargoConfig(ws)
+    _report_changes("Cargo patches", *cargo.sync())
+
+    if wasm: _check_wasm_toolchain()
+    if js: _check_vp()
+    if js or members.js_config.configured:
+        _report_changes("JS workspace packages", *members.js_config.sync(js, _vp_toolchain() if js else {}))
+
+    py_stamp = _upgrade_stamp(root, "fastws-upgraded", 1, upgrade)
+    cargo_stamp = _upgrade_stamp(root, "fastws-cargo-upgraded", 7, upgrade)
+    if cargo_stamp and cargo.crates:
+        _rustup_update(root)
+        _cargo_update(cargo.crates, workers)
+    venv = Venv.active(root, required=bool(projects))
+    if projects: venv.install(root, projects, upgrade=bool(py_stamp))
+    if venv: venv.write_pytest_pth()
+    post_js, pre_js = partition(_native_projects(projects), lambda p: p.bin_only and (p.root/'package.json').is_file())
+    _build_native_and_wasm(pre_js, wasm, build_workers, env_fn=_sync_cargo_env)
+    if py_stamp: py_stamp.touch()
+    if cargo_stamp: cargo_stamp.touch()
+    if js:
+        _run_quiet(["vp", "install"], root)
+        _build_js(root, build_workers)
+    _build_native_and_wasm(post_js, (), build_workers, env_fn=_sync_cargo_env)
 
 @call_parse
 async def ws_sync(
@@ -1106,37 +1140,7 @@ async def ws_sync(
         await _clone_repos(ws.entries, workers)
         dirs = list(ws.repos.values())
         merged = await _pull_changed(dirs, workers=workers)
-        try:
-            members = ws.members
-            projects, js, wasm = members.projects, members.js, members.wasm
-            cargo = _CargoConfig(ws)
-            added_p, removed_p = cargo.sync()
-            if added_p: print(f"Cargo patches added: {', '.join(added_p)}")
-            if removed_p: print(f"Cargo patches removed: {', '.join(removed_p)}")
-
-            if wasm: _check_wasm_toolchain()
-            if js: _check_vp()
-            if js or members.js_config.configured:
-                added_j, removed_j = members.js_config.sync(js, _vp_toolchain() if js else {})
-                if added_j: print(f"JS workspace packages added: {', '.join(added_j)}")
-                if removed_j: print(f"JS workspace packages removed: {', '.join(removed_j)}")
-
-            py_stamp, cargo_stamp = _upgrade_stamp(root, "fastws-upgraded"), _upgrade_stamp(root, "fastws-cargo-upgraded")
-            up, cargo_up = upgrade or _should_upgrade(py_stamp, 1), upgrade or _should_upgrade(cargo_stamp, 7)
-            if cargo_up and cargo.crates:
-                _rustup_update(root)
-                _cargo_update(cargo.crates, workers)
-            native = _native_projects(projects)
-            venv = Venv.active(root, required=bool(projects))
-            if projects: venv.install(root, projects, upgrade=up)
-            if venv: venv.write_pytest_pth()
-            post_js, pre_js = partition(native, lambda p: p.bin_only and (p.root/'package.json').is_file())
-            _build_native_and_wasm(pre_js, wasm, build_workers, env_fn=_sync_cargo_env)
-            if up: py_stamp.touch()
-            if cargo_up: cargo_stamp.touch()
-            if js: _sync_js(root, build_workers)
-            if post_js:
-                with ThreadPoolExecutor(max_workers=build_workers) as ex: list(ex.map(lambda p: p.develop(env=_sync_cargo_env(p.root)), post_js))
+        try: _sync_projects(ws, workers, upgrade, build_workers)
         finally: _warn_merged(merged)
         if (idx := _code_index(root, optional=True)) is not None: idx.update(dirs)
 
@@ -1206,8 +1210,7 @@ def _removals(ws, names):
     "Validate the entire batch before changing either repository list."
     targets = {}
     for arg in names:
-        key = _repo_key(_parse_github_repo(arg) or arg)
-        matches = [(r, d) for r, d in ws.repos.items() if key in (_repo_key(r), _repo_dir(r).casefold())]
+        matches = ws.match_repos(_parse_github_repo(arg) or arg)
         if not matches: raise SystemExit(f"Repo not listed: {arg}")
         if len(matches) > 1: raise SystemExit(f"Ambiguous repo: {arg}. Specify owner/repo.")
         repo, location = matches[0]
