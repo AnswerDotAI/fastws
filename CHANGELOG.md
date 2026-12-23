@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.0.53
+
+### New Features
+
+- Use the local Codefacts checkout for workspace indexing and detailed status ([#85](https://github.com/AnswerDotAI/fastws/pull/85)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.52
 
 ### New Features
