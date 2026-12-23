@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.0.54
+
+### New Features
+
+- Build WebAssembly once after generating its assets ([#86](https://github.com/AnswerDotAI/fastws/pull/86)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.53
 
 ### New Features
