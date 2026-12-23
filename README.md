@@ -347,7 +347,7 @@ After the editable install, fastws writes `_fastws_pytest.pth` into the target v
 
 Next, fastws runs `cargo develop` (in mixed Rust/Python projects and `bindings = "bin"` Rust CLI projects without a `package.json`) and `cargo wasm` (in repos declaring `[tool.fastws].wasm-package`) concurrently in one pool of up to one project per CPU by default, targeting the same venv and interpreter. Each `cargo wasm` build sets `CARGO_TARGET_DIR` to `<target>/wasm` so it does not contend with native builds on Cargo's target lock. For clean Git checkouts, sync sets `CARGO_INCREMENTAL=0` on `cargo develop` and `cargo wasm` (unless `CARGO_INCREMENTAL` is already set) so `sccache` caches workspace crates; dirty checkouts keep each repo's configured incremental setting. Cargo skips unchanged compilation inputs.
 
-After that build pool finishes, fastws runs any deferred `post-develop-module` generators (and wheel data copies), then re-runs `cargo wasm` once for any wasm package whose generator ran so generated assets and each `wasm/pkg/package.json` are up to date before JavaScript installation.
+A WebAssembly package that uses a `post-develop-module` generator waits for that generator before running `cargo wasm`. Fastws runs the generators and copies wheel data after the native builds finish, before JavaScript installation.
 
 Fastws then runs `vp install` at the workspace root (driving pnpm underneath). Native pnpm workspaces link local packages whose versions satisfy their consumers' ordinary dependency ranges; consumer manifests need no local paths or special workspace protocol.
 

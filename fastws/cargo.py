@@ -47,8 +47,10 @@ class Project:
         self.py_src = self.root/self.maturin['python-source'] if 'python-source' in self.maturin else None
         self.data = self.root/data if (data := self.maturin.get('data')) else None
         self.dev_profile = self.fastws.get('dev-profile', 'release')
+        self.maturin_profile = self.maturin.get('profile')
         self.is_native = self.bin_only or self.py_src is not None
         self.native_binaries = self.fastws.get('native-binaries', False)
+        self.generator = self.fastws.get('post-develop-module')
 
     def develop(
         self,
@@ -81,18 +83,16 @@ class Project:
         local:bool=False, # Skip copying wheel data into the installation prefix?
     )->bool: # True if a `post-develop-module` generator ran
         "Run any `post-develop-module` generator and copy wheel data into the installation prefix."
-        ran = False
-        if generator := self.fastws.get('post-develop-module'):
+        if self.generator:
             gen_env = os.environ | (env or {})
             if local and not self.bin_only and self.py_src: gen_env['PYTHONPATH'] = os.pathsep.join(filter(None, [str(self.py_src), gen_env.get('PYTHONPATH')]))
-            subprocess.run([sys.executable, '-m', generator], cwd=self.root, env=gen_env, check=True)
-            ran = True
+            subprocess.run([sys.executable, '-m', self.generator], cwd=self.root, env=gen_env, check=True)
         # Editable builds through `build_backend` don't install the wheel's data files, which a wheel install puts under the prefix.
         if not local and self.data and (data := self.data/'data').is_dir():
             venv = _install_env()
             for f in data.rglob('*'):
                 if f.is_file(): replace(f, venv.path/f.relative_to(data))
-        return ran
+        return bool(self.generator)
 
     def build(
         self,
@@ -116,7 +116,7 @@ class Project:
         target = _build_target(target, manylinux if zig else None, env)
         if library: cmd.append('--lib')
         if binaries: cmd.append('--bins')
-        if profile := profile or cfg.get('profile'): cmd += ['--profile', profile]
+        if profile := profile or self.maturin_profile: cmd += ['--profile', profile]
         if target: cmd += ['--target', target]
         if features := features or cfg.get('features'): cmd += ['--features', features if isinstance(features, str) else ','.join(features)]
         for flag, active in [('all-features', all_features), ('no-default-features', no_default_features)]:

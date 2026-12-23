@@ -29,9 +29,9 @@ def _stage(config_settings, default_profile='release'):
     parser.add_argument('--zig', action='store_true')
     parser.add_argument('--manylinux', '--compatibility')
     args, _ = parser.parse_known_args(maturin.get_maturin_pep517_args(config_settings))
-    profile = args.profile or ('release' if args.release else project.maturin.get('profile', default_profile))
-    project.stage_binaries(profile, args.target, args.features, args.all_features, args.no_default_features,
-        zig=args.zig, manylinux=args.manylinux)
+    args.profile = args.profile or ('release' if args.release else project.maturin_profile or default_profile)
+    del args.release
+    project.stage_binaries(**vars(args))
 
 
 def build_wheel(
