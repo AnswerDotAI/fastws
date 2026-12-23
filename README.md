@@ -156,17 +156,16 @@ ws-pull
 
 ### `ws-index`
 
-`ws-sync` builds a code index when `nlines>=0.1.2` is installed. Run `ws-index` between syncs to pick up local changes without pulling, installing or building anything. It prints the cache path and number of files added, changed or removed.
+To enable indexing, add your local Codefacts checkout with `ws-add /path/to/codefacts`. Each `ws-sync` then refreshes the index. Run `ws-index` between syncs to pick up local changes without pulling, installing or building anything. It prints the cache path and number of files added, changed or removed.
 
 ```bash
-pip install 'nlines>=0.1.2'
 ws-index
 ws-index --workspace ~/aai-ws
 ```
 
-The index covers checkouts in `repos.txt` and `repos-local.txt`, including external paths. Each workspace has one index under `$XDG_CACHE_HOME/nlines` (default `~/.cache/nlines`). Using `--repos-file` replaces the selection for that workspace.
+The index covers checkouts in `repos.txt` and `repos-local.txt`, including external paths. Each workspace has one index under `$XDG_CACHE_HOME/codefacts` (default `~/.cache/codefacts`). Using `--repos-file` replaces the selection for that workspace.
 
-The index includes production Python, Rust, JavaScript, TypeScript and TSX files. For fastship projects, run `ship-export` before `ws-index` so definitions point to the current Python files. Use `nlines defs L.first` from inside the workspace to print the matching file locations, or add `--json` for editor integration.
+The index includes production Python, Rust, JavaScript, TypeScript and TSX files. For fastship projects, run `ship-export` before `ws-index` so definitions point to the current Python files. Use `cfact defs L.first` from inside the workspace to print the matching file locations, or add `--json` for editor integration.
 
 In Python, `ws_index()` opens the cached snapshot without scanning files. Matches are candidates by name, not proof that a call resolves to a particular definition.
 
@@ -190,7 +189,7 @@ ws-status --dirs
 ws-status --stat
 ```
 
-Plain `ws-status` and `--branches` do not require `nlines`. Install `nlines` (`pip install nlines`) for the three detailed views:
+Plain `ws-status` and `--branches` do not require `codefacts`. The three detailed views use the same local Codefacts checkout as [`ws-index`](#ws-index):
 
 - `--summary` shows one row per repo with net changes, untracked files or unpushed commits.
 - `--dirs` groups changes by top-level directory within each repo (`.` for root files).
@@ -202,7 +201,7 @@ In `--summary`, `Other` combines edits to multiline string continuations, docstr
 
 The detailed views compare the working tree with `HEAD` and include untracked files. If you stage an edit and then undo it in the working tree, plain `ws-status` shows the staged and unstaged changes. The detailed views omit the file because its contents match `HEAD`.
 
-For fastship projects, run `ship-export` before reviewing changes. `nlines` counts the exported Python files and treats unexported notebook cells as tests. Changes to notebook outputs, binary files and generated boilerplate contribute zero edits.
+For fastship projects, run `ship-export` before reviewing changes. `codefacts` counts the exported Python files and treats unexported notebook cells as tests. Changes to notebook outputs, binary files and generated boilerplate contribute zero edits.
 
 ### `ws-branches`
 
@@ -314,7 +313,7 @@ Syncing proceeds in this order:
 2. Read the updated shared and local lists and clone missing repos. Clone failures stop the sync before installation.
 3. Pull project updates, using the same changed-origin check as `ws-pull`.
 4. Update workspace metadata and install the projects.
-5. Refresh the [code index](#ws-index) if `nlines>=0.1.2` is installed.
+5. Refresh the [code index](#ws-index) if `codefacts` is installed.
 
 By default, `ws-sync` locates the workspace root by walking the current directory and its ancestors for `repos.txt`, `repos-local.txt`, or `fastws.toml`, falling back to the active `VIRTUAL_ENV` parent.
 

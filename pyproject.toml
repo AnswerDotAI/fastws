@@ -29,7 +29,6 @@ dev = [
   "fastship",
   "build",
   "twine",
-  "nlines>=0.1.2",
   "pytest",
   "pytest-asyncio",
 ]
