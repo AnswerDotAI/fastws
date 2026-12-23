@@ -1,4 +1,4 @@
-import os, subprocess, pytest
+import importlib.util, os, subprocess, pytest
 from fastgit import Git
 import fastws.core as core
 
@@ -87,6 +87,7 @@ def test_workspace_discovery_and_config(tmp_path, monkeypatch):
     ]
     assert set(members.js) == {(ws/'unlisted').resolve(), ext.resolve()}
 
+    if not importlib.util.find_spec('codefacts'): return
     monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path/'cache'))
     for d in (ws/'app', ext, ws/'unlisted'): (d/'module.py').write_text('def shared(): pass')
     core.ws_index(ws).update(workspace.repos.values())

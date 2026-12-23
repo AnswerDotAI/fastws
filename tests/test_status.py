@@ -1,4 +1,4 @@
-import pytest
+import importlib.util, pytest
 from fastgit import Git
 import fastws.core as core
 
@@ -66,6 +66,7 @@ async def test_ws_status_stat_summary_root_unborn_and_upstream(tmp_path, capsys)
     assert " M a.py" in plain
     assert "=== feat ===\nunpushed commits" in plain
 
+    if not importlib.util.find_spec('codefacts'): return
     repos = await core._status_repos(ws, "repos.txt", branches=False, detailed=True)
     rows = [core._review_row(r, 'Repo') for r in repos]
     assert [r['Repo'] for r in rows] == ['big', 'unborn', 'binonly', 'ws', 'feat']

@@ -422,7 +422,7 @@ def _status_file(f):
     return AttrDict(label=label, directory=directory, untracked=untracked, edits=f.edits)
 
 def _group(label, files, unpushed=""):
-    from nlines import EditCounts
+    from codefacts import EditCounts
     edits = sum((f.edits for f in files), EditCounts())
     return AttrDict(label=label, edits=edits, files=files, untracked=sum(f.untracked for f in files), unpushed=unpushed)
 
@@ -480,10 +480,10 @@ async def ws_pull(
     _warn_merged(await _pull_changed(list(ws.repos.values()), workers))
 
 def _code_index(root, *, optional=False):
-    try: from nlines import CodeIndex
+    try: from codefacts import CodeIndex
     except ImportError:
         if optional: return
-        raise SystemExit("ws-index requires nlines. Install it with: pip install 'nlines>=0.1.2'") from None
+        raise SystemExit("ws-index requires codefacts. Add your local checkout with `ws-add`.") from None
     return CodeIndex(root)
 
 @call_parse
@@ -501,8 +501,8 @@ def ws_index(
 async def _status_repos(workspace, repos_file, branches, detailed):
     diff = None
     if detailed:
-        try: from nlines import diff
-        except ImportError: raise SystemExit("Detailed ws-status requires nlines. Install it with: pip install nlines") from None
+        try: from codefacts import diff
+        except ImportError: raise SystemExit("Detailed ws-status requires codefacts. Add your local checkout with `ws-add`.") from None
     ws = Workspace(workspace, repos_file)
     root = ws.root
     member_dirs = [d for d in ws.repos.values() if d.resolve() != root]
@@ -520,7 +520,7 @@ async def ws_status(
     dirs: bool = False,  # Group review counts by top-level directory
     workspace: str = "",  # Workspace root; defaults to active venv parent when available
 ):
-    "Show workspace changes and unpushed commits. Detailed views use nlines."
+    "Show workspace changes and unpushed commits. Detailed views use codefacts."
     detailed = stat or summary or dirs
     res = await _status_repos(workspace, repos_file, branches, detailed)
     if summary:
