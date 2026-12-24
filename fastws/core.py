@@ -689,7 +689,6 @@ def ws_build(
     out_path.mkdir(parents=True, exist_ok=True)
     py, packages, js_graph = _build_selection(members, project)
     selected_wasm = {p:w for p,w in members.wasm.items() if w.link in packages}
-    wasm_owner = {w.pack:p.root for p,w in selected_wasm.items()}
     sdists, tarballs = _sdists_by_pkg(out_path), _npm_dists_by_pkg(out_path)
     if selected_wasm:
         _check_wasm_toolchain()
@@ -702,13 +701,13 @@ def ws_build(
     artifacts += [_Artifact(p['name'], d, tarballs, npm=True) for d,p in npm.items() if p.get('name') and p.get('version') and not p.get('private')]
     build_dirs = [d for d,p in packages.items() if npm.get(d, p).get('scripts', {}).get('build')]
     inputs = _build_inputs(py, members.nested, build_dirs, js_graph)
-    dirs = set(npm) | set(wasm_owner.values()) | {p.root for p in py}
+    dirs = set(npm) | {p.root for p in (*py, *selected_wasm)}
     lock = root/'pnpm-lock.yaml'
 
     def stale():
         if force or not any(a.previous for a in artifacts): return artifacts
         mtimes = {d: _src_mtime(d) for d in dirs}
-        for pkg, owner in wasm_owner.items(): mtimes[pkg] = mtimes[owner] = max(mtimes[pkg], mtimes[owner])
+        for p,w in selected_wasm.items(): mtimes[w.pack] = mtimes[p.root] = max(mtimes[w.pack], mtimes[p.root])
         lock_mtime = lock.stat().st_mtime if lock.exists() else 0
         for d in inputs: mtimes[d] = max(mtimes[d], lock_mtime)
         return [a for a in artifacts if a.stale(mtimes, inputs)]
