@@ -12,7 +12,7 @@ import asyncio, fnmatch, json, os, re, shlex, shutil, subprocess, sys, tarfile, 
 from pathlib import Path
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
-from functools import cached_property, partial
+from functools import cache, cached_property, partial
 from tempfile import TemporaryDirectory
 
 from fastcore.basics import AttrDict, groupby, partition
@@ -546,7 +546,8 @@ async def ws_branches(
 _BUILD_SKIP_DIRS = {".git", "__pycache__", ".venv", "node_modules", "dist", "build", "target", ".ipynb_checkpoints", ".pytest_cache", ".mypy_cache"}
 
 def _src_mtime(d: Path) -> float:
-    "Newest file mtime under `d`, ignoring VCS internals and build outputs"
+    "Mtime of a file or its newest source file if a directory; skip VCS internals and build outputs."
+    if d.is_file(): return d.stat().st_mtime
     newest = 0.0
     for dirpath, dirnames, filenames in os.walk(d):
         dirnames[:] = [o for o in dirnames if o not in _BUILD_SKIP_DIRS and not o.endswith(".egg-info")]
@@ -574,9 +575,9 @@ class _Artifact:
         self.name, self.path, self.npm = name, path, npm
         self.previous = existing.get(name if npm else canonicalize_name(name), ())
 
-    def stale(self, mtimes, inputs):
+    def stale(self, mtime, inputs):
         if not self.previous: return True
-        return max(mtimes[d] for d in inputs.get(self.path, (self.path,))) > max(p.stat().st_mtime for p in self.previous)
+        return max(map(mtime, inputs.get(self.path, (self.path,)))) > max(p.stat().st_mtime for p in self.previous)
 
     def pack(self, root, out):
         with TemporaryDirectory(prefix='.fastws-', dir=out) as tmp:
@@ -620,12 +621,17 @@ def _build_selection(members, project: str|None):
     dirs = _dependency_dirs(matches.pop(), graph)
     return [p for p in py if p.root in dirs], {d: p for d,p in packages.items() if d in dirs}, js_graph
 
-def _build_inputs(py, nested, build_dirs, js_graph):
-    "Local JS inputs to generated assets, including nested packages shipped in Python sdists."
-    inputs = {d: _dependency_dirs(d, js_graph) for d in build_dirs}
+def _build_inputs(py, nested, build_dirs, js_graph, wasm, lock):
+    "Files and directories that invalidate each built distribution, beyond its own sources."
+    inputs = {d: _dependency_dirs(d, js_graph) | {lock} for d in build_dirs}
     for p in py:
         for d in nested.get(p.root, ()):
             if d in inputs: inputs.setdefault(p.root, {p.root}).update(inputs[d])
+    for p,w in wasm.items():
+        pair = {p.root, w.pack}
+        for deps in inputs.values():
+            if not pair.isdisjoint(deps): deps.update(pair)
+        for d in pair: inputs.setdefault(d, pair)
     return inputs
 
 @contextmanager
@@ -694,17 +700,12 @@ def ws_build(
     artifacts = [_Artifact(p.name, p.root, sdists) for p in py]
     artifacts += [_Artifact(p['name'], d, tarballs, npm=True) for d,p in npm.items() if p.get('name') and p.get('version') and not p.get('private')]
     build_dirs = [d for d,p in packages.items() if npm.get(d, p).get('scripts', {}).get('build')]
-    inputs = _build_inputs(py, members.nested, build_dirs, js_graph)
-    dirs = set(npm) | {p.root for p in (*py, *selected_wasm)}
-    lock = root/'pnpm-lock.yaml'
+    inputs = _build_inputs(py, members.nested, build_dirs, js_graph, selected_wasm, root/'pnpm-lock.yaml')
 
     def stale():
-        if force or not any(a.previous for a in artifacts): return artifacts
-        mtimes = {d: _src_mtime(d) for d in dirs}
-        for p,w in selected_wasm.items(): mtimes[w.pack] = mtimes[p.root] = max(mtimes[w.pack], mtimes[p.root])
-        lock_mtime = lock.stat().st_mtime if lock.exists() else 0
-        for d in inputs: mtimes[d] = max(mtimes[d], lock_mtime)
-        return [a for a in artifacts if a.stale(mtimes, inputs)]
+        if force: return artifacts
+        mtime = cache(_src_mtime)
+        return [a for a in artifacts if a.stale(mtime, inputs)]
 
     todo = stale()
     if todo and (build_dirs or any(a.npm for a in todo)): _check_vp()

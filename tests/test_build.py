@@ -44,10 +44,13 @@ wasm-package = { name = "@example/unused-wasm", path = "wasm/pkg" }''')
     (assets/'package.json').write_text('{"name":"@example/assets","version":"1.0.0"}')
     ws = core.Workspace(root).members
     assert root_wasm.resolve() in ws.js and (root_wasm/'wasm/pkg').resolve() not in ws.js
-    py, packages, _ = core._build_selection(ws, 'APP')
+    py, packages, graph = core._build_selection(ws, 'APP')
     assert {p.name for p in py} == {'app', 'my-lib', 'external', 'unused-wasm', 'root-wasm'}
     assert set(packages) == {frontend, assets, root_wasm.resolve(), (used_wasm/'wasm/pkg').resolve()}
     assert (unused_wasm/'wasm/pkg').resolve() not in packages
+    wasm = {p:w for p,w in ws.wasm.items() if w.link in packages}
+    inputs = core._build_inputs(py, ws.nested, [frontend], graph, wasm, root/'pnpm-lock.yaml')
+    assert inputs[app] == {app, frontend, assets, root/'pnpm-lock.yaml', used_wasm, used_wasm/'wasm/pkg', root_wasm, root_wasm/'wasm/pkg'}
     assert set(core._build_selection(ws, '@example/unused-wasm')[1]) == {(unused_wasm/'wasm/pkg').resolve()}
     assert set(core._build_selection(ws, '@example/assets')[1]) == {assets}
     with pytest.raises(SystemExit, match='No workspace project'): core._build_selection(ws, 'missing')
