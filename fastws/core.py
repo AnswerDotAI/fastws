@@ -105,11 +105,10 @@ def _matches_ws(name: str, pattern: str) -> bool:
     pattern = pattern.strip()
     return any(fnmatch.fnmatch(candidate, normalized) for candidate in (name, f"./{name}") for normalized in (pattern, pattern.removeprefix("./")))
 
-def _project_dirs(root: Path, manifest="", members=("*",), exclude=()) -> list[Path]:
-    "Expand member patterns into unique directories, optionally requiring a manifest; exclusions are relative to root."
+def _project_dirs(root: Path, manifest="", members=("*",)) -> list[Path]:
+    "Expand member patterns into unique directories, optionally requiring a manifest."
     dirs = dict.fromkeys(d for pat in members for d in sorted(root.glob(pat)))
-    return [d for d in dirs if d.is_dir() and (not manifest or (d/manifest).is_file())
-        and not any(_matches_ws(os.path.relpath(d, root), e) for e in exclude)]
+    return [d for d in dirs if d.is_dir() and (not manifest or (d/manifest).is_file())]
 
 class Workspace:
     """Resolve a workspace root and read its configuration, repository lists and project manifests on first use.
@@ -147,16 +146,15 @@ class Workspace:
         "Python projects from the lists and JS and WASM packages including unlisted workspace directories."
         root = self.root
         exclude = self.config.get("exclude", [])
-        listed = {d.resolve():_project(d, extras) for _,d,extras in self.entries if not _is_excluded(root, d, exclude)}
+        def excluded(*names): return any(_matches_ws(name, e) for e in exclude for name in names)
+        listed = {d.resolve():_project(d, extras) for _,d,extras in self.entries if not excluded(d.name, _rel_ws_path(root, d))}
         projects = [p for p in listed.values() if p and p.name]
 
         def ok(d):
             if d.name.startswith((".", "_")) or d.name == "node_modules": return False
-            if not exclude: return True
-            rel = _rel_ws_path(root, d)
-            return not any(_matches_ws(rel, e) for e in exclude)
+            return not excluded(_rel_ws_path(root, d))
 
-        local = _project_dirs(root, exclude=exclude)
+        local = [d for d in _project_dirs(root) if not excluded(d.name)]
         repos = dict.fromkeys(d.resolve() for d in [*local, *listed] if d.is_dir() and ok(d))
         js_config = _JsConfig(root)
         roots = [*local, *_project_dirs(root, members=js_config.patterns), *listed]
@@ -207,11 +205,6 @@ def _remove_from_repos_file(path: Path, keys: set[str]):
 def _project(d: Path, extras=()) -> Project|None:
     try: return Project(d, extras)
     except tomllib.TOMLDecodeError: print(f"Skipping invalid TOML: {d/'pyproject.toml'}")
-
-def _is_excluded(root: Path, d: Path, exclude) -> bool:
-    if not exclude: return False
-    rel = os.path.relpath(d.resolve(), root.resolve())
-    return any(_matches_ws(rel, e) or _matches_ws(d.name, e) for e in exclude)
 
 async def _clone_one(repo: str, d: Path) -> str|None:
     if d.exists(): return
@@ -689,7 +682,8 @@ def ws_build(
     out_path.mkdir(parents=True, exist_ok=True)
     py, packages, js_graph = _build_selection(members, project)
     selected_wasm = {p:w for p,w in members.wasm.items() if w.link in packages}
-    sdists, tarballs = _sdists_by_pkg(out_path), _npm_dists_by_pkg(out_path)
+    sdists = _sdists_by_pkg(out_path) if py else {}
+    tarballs = _npm_dists_by_pkg(out_path) if packages else {}
     if selected_wasm:
         _check_wasm_toolchain()
         with _cli_errors(): _build_native_and_wasm(_native_projects(selected_wasm), selected_wasm, workers)
@@ -1022,7 +1016,7 @@ def _js_graph(members):
     packages = {}
     for d in members.js:
         if d in members.npm: packages[d] = members.npm[d]
-        elif (d/"package.json").is_file(): packages[d] = json.loads((d/"package.json").read_text())
+        elif (path := d/"package.json").is_file(): packages[d] = json.loads(path.read_text())
         elif d in wasm_by_dir: packages[d] = {"name": wasm_by_dir[d]}
     names = {data["name"]: d for d,data in packages.items() if data.get("name")}
     graph = {d: {names[n] for key in ("dependencies", "devDependencies", "optionalDependencies")
@@ -1157,10 +1151,6 @@ async def ws_add(
     else: print(f"Repo already present: {repo}")
     await ws_sync(str(ws.root), repos_file, workers=workers)
 
-def _is_repo_spec(repo: str) -> bool:
-    repo = repo.strip().rstrip("/").removesuffix(".git")
-    return bool(_parse_github_repo(repo) or re.fullmatch(r"[^/\s]+/[^/\s]+", repo))
-
 def _origin_repo(d: Path) -> str:
     "Canonical owner/repo from `d`'s GitHub origin remote"
     if not (d/".git").exists(): raise SystemExit(f"{d.name} is not a git repository: `git init` it and create a remote, e.g. `gh repo create <owner>/{d.name} --source={d} --push`")
@@ -1169,25 +1159,22 @@ def _origin_repo(d: Path) -> str:
         raise SystemExit(f"{d.name} has no GitHub 'origin' remote: create one, e.g. `gh repo create <owner>/{d.name} --source={d} --push`")
     return parsed
 
-def _home_relative(loc: str) -> str:
+def _home_relative(d: Path) -> str:
     "Record locations under the home directory in portable `~/...` form"
-    p = Path(loc).expanduser()
-    try: return "~/" + str(p.relative_to(Path.home()))
-    except ValueError: return str(loc)
+    try: return "~/" + str(d.relative_to(Path.home()))
+    except ValueError: return str(d)
 
 def _resolve_add_target(root: Path, repo: str) -> tuple[str, str|None, set[str]]:
     "Return the repo, optional checkout location and extras for a personal entry."
-    if repo.startswith(("~", "/", ".")) and (d := Path(repo).expanduser()).is_dir():
-        if d.resolve().parent == root.resolve(): repo = d.name
-        else: return _origin_repo(d), _home_relative(repo), set()
-    d = root/repo
-    if _is_repo_spec(repo) or not d.is_dir():
+    if repo.startswith(("~", "/", ".")): d = Path(repo).expanduser().resolve()
+    elif "/" in repo.rstrip("/") or not (d := root/repo).is_dir():
         spec, location, extras = _parse_repo_line(repo)
         return _normalize_repo(spec), location, extras
     parsed = _origin_repo(d)
+    if d.parent != root: return parsed, _home_relative(d), set()
     if not any((d/f).exists() for f in ("pyproject.toml", "Cargo.toml", "package.json")):
         raise SystemExit(f"{d.name} has no pyproject.toml, Cargo.toml or package.json: scaffold the project first, then re-run ws-add")
-    return parsed, None, set()
+    return parsed, None if d.name == _repo_dir(parsed) else d.name, set()
 
 def _resolve_repo_dir(root: Path, repo: str) -> Path:
     root = root.resolve()

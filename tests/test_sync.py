@@ -62,6 +62,18 @@ def test_invalid_repo_extras(entry):
     with pytest.raises(SystemExit, match='Invalid repo entry'): core._resolve_add_target(core.Path('/ws'), entry)
 
 
+def test_add_checkout_by_path(tmp_path, monkeypatch):
+    root, external = tmp_path/'ws', tmp_path/'external'
+    local = root/'my-app'
+    local.mkdir(parents=True)
+    (local/'pyproject.toml').write_text('')
+    for d,name in ((local,'app'), (external,'external')): mk_repo(d).remote('add', 'origin', f'git@github.com:org/{name}.git')
+    monkeypatch.chdir(local)
+    for path in ('.', '../../external'): core._add_repo(core.Workspace(root), *core._resolve_add_target(root, path))
+    assert core.Workspace(root).repos == {'org/app':local, 'org/external':external}
+    with pytest.raises(SystemExit): core._resolve_add_target(root, '../missing')
+
+
 def test_workspace_discovery_and_config(tmp_path, monkeypatch):
     ws, ext, group = tmp_path/'ws', tmp_path/'external checkout', tmp_path/'group'
     (ws/'app'/'src').mkdir(parents=True)
