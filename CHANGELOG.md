@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.0.55
+
+### Bug Fixes
+
+- Preserve checkout locations when adding repositories by path ([#87](https://github.com/AnswerDotAI/fastws/pull/87)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.54
 
 ### New Features
