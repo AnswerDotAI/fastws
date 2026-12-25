@@ -78,6 +78,23 @@ async def _summarize(repo, evidence, model, max_chars):
     if not summary: raise ValueError('Model returned no summary')
     return summary
 
+async def _repo_news(job, end, commits, model, max_chars):
+    repo, path, since = job
+    if not isinstance(since, datetime): since = _date(since)
+    owner, name = repo_details(repo)
+    api, g = GhApi(owner=owner, repo=name), Git(path, sync=False, raise_exc=True)
+    if commits:
+        branch = await api.default_branch()
+        ref = f'refs/remotes/origin/{branch}'
+        await g.fetch('--quiet', 'origin', f'+refs/heads/{branch}:{ref}')
+        info, evidence = await _commit_context(g, ref, since, end)
+    else:
+        releases = [r async for page in paged(api.repos.list_releases, per_page=100) for r in page]
+        info, evidence = await _release_context(g, releases, since, end)
+    if not evidence: return ''
+    summary = await _summarize(repo, evidence, model, max_chars)
+    return f'## {name}\n\n{info}\n\n{summary}\n'
+
 async def _report_news(entries, results, saved, timestamp):
     "Print results as they arrive and return whether any repo failed. With `saved`, advance successful repos, even those with no news."
     from rich.console import Console
@@ -120,7 +137,7 @@ async def ws_news(
     start = _date(since) if since else end - timedelta(days=days)
     if start >= end: raise SystemExit('--since must precede --until')
     ws = Workspace(workspace, repos_file)
-    entries = ws.match_repos(project) if project else list(ws.repos.items())
+    entries = ws.match_repos(project) if project else ws.repos.items()
     if not entries: raise SystemExit('No matching workspace repos')
     saved = {}
     if since_last:
@@ -128,26 +145,9 @@ async def ws_news(
         state = json.loads(checkpoint.read_text()) if checkpoint.exists() else {}
         saved = state.setdefault('commits' if commits else 'releases', {})
 
-    async def news(entry):
-        repo, path = entry
-        key = repo.casefold()
-        since = _date(saved[key]) if key in saved else start
-        owner, name = repo_details(repo)
-        api, g = GhApi(owner=owner, repo=name), Git(path, sync=False, raise_exc=True)
-        if commits:
-            branch = await api.default_branch()
-            ref = f'refs/remotes/origin/{branch}'
-            await g.fetch('--quiet', 'origin', f'+refs/heads/{branch}:{ref}')
-            info, evidence = await _commit_context(g, ref, since, end)
-        else:
-            releases = [r async for page in paged(api.repos.list_releases, per_page=100) for r in page]
-            info, evidence = await _release_context(g, releases, since, end)
-        if not evidence: return ''
-        summary = await _summarize(repo, evidence, model or sonn, max_chars)
-        return f'## {name}\n\n{info}\n\n{summary}\n'
-
-    results = parallel_async_gen(news, entries, n_workers=workers, return_exceptions=True)
-    failed = await _report_news(entries, results, saved if since_last else None, end.isoformat())
+    jobs = [(repo, path, saved.get(repo.casefold(), start)) for repo, path in entries]
+    results = parallel_async_gen(_repo_news, jobs, end, commits, model or sonn, max_chars, n_workers=workers, return_exceptions=True)
+    failed = await _report_news(jobs, results, saved if since_last else None, end.isoformat())
     if since_last:
         with atomic_save(checkpoint, mode='w') as f: json.dump(state, f, indent=2)
     if failed: raise SystemExit(1)

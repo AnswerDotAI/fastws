@@ -21,6 +21,9 @@ def _install_env():
     "Standalone cargo develop can install into the running Python's prefix without an active venv."
     return Venv.active(required=False) or Venv(sys.prefix)
 
+def _install_binaries(artifacts, dest):
+    return [replace(exe, dest/Path(exe).name) for m in artifacts if (exe := m.get('executable'))]
+
 class Project:
     """A checkout and its Python and Cargo settings, read once from `pyproject.toml`. `name` is None for checkouts without a Python package or with a template name.
 
@@ -70,10 +73,7 @@ class Project:
             module = self.maturin.get('module-name', artifact['target']['name'])
             ext = self.py_src/Path(*module.split('.'))
             replace(lib, ext.with_name(ext.name + sysconfig.get_config_var('EXT_SUFFIX')))
-        if not local and binaries:
-            scripts = _install_env().bin
-            for m in artifacts:
-                if exe := m.get('executable'): replace(Path(exe), scripts/Path(exe).name)
+        if not local and binaries: _install_binaries(artifacts, _install_env().bin)
         if post: self.post_develop(env=env, local=local)
 
     def post_develop(
@@ -152,7 +152,7 @@ class Project:
         artifacts = self.build(library=False, binaries=True, profile=profile, target=target, features=features,
             all_features=all_features, no_default_features=no_default_features, for_maturin=True, zig=zig, manylinux=manylinux)
         if dest.exists(): shutil.rmtree(dest)
-        return [replace(m['executable'], dest/Path(m['executable']).name) for m in artifacts if m.get('executable')]
+        return _install_binaries(artifacts, dest)
 
 
 def cargo(

@@ -948,12 +948,12 @@ def _vp_overrides(data, shared, toolchain):
     "Use Vite+ versions for Vite and Vitest unless a shared override names the package explicitly."
     shared_ov = shared["overrides"] if isinstance(shared.get("overrides"), dict) else {}
     ov = dict(data.get("overrides") or {})
-    for name,key in (("vite","vite-plus-core"), ("vitest","vitest")):
+    for name,key,prefix in (("vite","vite-plus-core","npm:@voidzero-dev/vite-plus-core@"), ("vitest","vitest","")):
         if not (version := toolchain.get(key)): continue
         ov.pop(name, None)
         wildcard = f"{name}@*"
         if name in shared_ov: ov.pop(wildcard, None)
-        else: ov[wildcard] = f"npm:@voidzero-dev/vite-plus-core@{version}" if name=="vite" else version
+        else: ov[wildcard] = prefix+version
     if ov or "overrides" in data: data["overrides"] = ov
 
 def merge_pnpm_workspace(data: dict, member_rels: list[str], root: Path, shared: dict = None,
