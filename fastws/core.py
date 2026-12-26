@@ -101,10 +101,6 @@ def _fastws_cfg(root: Path, project=None) -> dict:
         return data.get("tool", {}).get("fastws", data)
     return (project or Project(root)).fastws
 
-def _matches_ws(name: str, pattern: str) -> bool:
-    pattern = pattern.strip()
-    return any(fnmatch.fnmatch(candidate, normalized) for candidate in (name, f"./{name}") for normalized in (pattern, pattern.removeprefix("./")))
-
 def _project_dirs(root: Path, manifest="", members=("*",)) -> list[Path]:
     "Expand member patterns into unique directories, optionally requiring a manifest."
     dirs = dict.fromkeys(d for pat in members for d in sorted(root.glob(pat)))
@@ -136,6 +132,11 @@ class Workspace:
     @cached_property
     def repos(self) -> dict[str, Path]: return {repo:d for repo,d,_ in self.entries}
 
+    @cached_property
+    def _crate_dirs(self) -> list[Path]:
+        "Cargo roots, independent of Python project membership."
+        return [d for d in _project_dirs(self.root, "Cargo.toml") if not d.name.startswith((".", "_"))]
+
     def match_repos(self, project):
         "Listed (owner/repo, path) pairs matching a repository name or owner/repo."
         key = _repo_key(project)
@@ -143,45 +144,49 @@ class Workspace:
 
     @cached_property
     def members(self):
-        "Python projects from the lists and JS and WASM packages including unlisted workspace directories."
+        "Listed Python projects and local JS and WASM packages. `js` maps link directories to manifests in discovery order."
         root = self.root
-        exclude = self.config.get("exclude", [])
-        def excluded(*names): return any(_matches_ws(name, e) for e in exclude for name in names)
-        listed = {d.resolve():_project(d, extras) for _,d,extras in self.entries if not excluded(d.name, _rel_ws_path(root, d))}
+        patterns = {p.strip() for p in self.config.get("exclude", [])}
+        patterns |= {p.removeprefix("./") for p in patterns}
+        def excluded(name): return any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(f"./{name}", p) for p in patterns)
+        def excluded_path(d): return bool(patterns) and excluded(d.relpath(root).as_posix())
+        listed = {d.resolve():_project(d, extras) for _,d,extras in self.entries if not excluded(d.name) and not excluded_path(d)}
         projects = [p for p in listed.values() if p and p.name]
 
         def ok(d):
             if d.name.startswith((".", "_")) or d.name == "node_modules": return False
-            return not excluded(_rel_ws_path(root, d))
+            return not excluded_path(d)
 
         local = [d for d in _project_dirs(root) if not excluded(d.name)]
         repos = dict.fromkeys(d.resolve() for d in [*local, *listed] if d.is_dir() and ok(d))
-        js_config = _JsConfig(root)
-        roots = [*local, *_project_dirs(root, members=js_config.patterns), *listed]
-        npm, members = {}, []
-        for d in dict.fromkeys(roots):
-            path = d/"package.json"
-            if not path.is_file() or not ok(d): continue
-            npm[d.resolve()] = data = json.loads(path.read_text())
-            members.append(d)
-            members += _project_dirs(d, "package.json", _workspace_patterns(data, path))
+        js_config, js = _JsConfig(root), {}
+        def add_js(d, name=None):
+            if not ok(d): return
+            d = d.resolve()
+            if d not in js:
+                path = d/"package.json"
+                if path.is_file(): js[d] = json.loads(path.read_text())
+                elif name: js[d] = {"name": name}
+            return js.get(d)
 
-        wasm, nested, superseded = {}, {}, set()
+        roots = [*local, *_project_dirs(root, members=js_config.patterns), *listed]
+        for d in dict.fromkeys(roots):
+            if (data := add_js(d)) is not None:
+                for sub in _project_dirs(d, members=_workspace_patterns(data, d/"package.json")): add_js(sub)
+
+        wasm, nested = {}, {}
         for d in repos:
             p = listed[d] if d in listed else _project(d)
             if p is None: continue
             cfg = _fastws_cfg(d, p)
-            if spec := _wasm_package_spec(d, cfg, npm): wasm[p] = spec
+            if spec := _wasm_package_spec(d, cfg, js): wasm[p] = spec
             if not (d/"pyproject.toml").is_file(): continue
-            if paths := _js_package_specs(d, cfg):
-                nested[d] = paths
-                members += paths
-            if spec:
-                if spec.link != spec.pack: superseded.add(spec.pack)
-                else: members.append(spec.link)
-        js_paths = dict.fromkeys(d.resolve() for d in members if ok(d))
-        js = [d for d in js_paths if d not in superseded]
-        return AttrDict(projects=projects, js=js, wasm=wasm, nested=nested, npm=npm, js_config=js_config)
+            for path in _js_package_specs(d, cfg):
+                if add_js(path) is not None: nested.setdefault(d, []).append(path)
+            if spec and spec.link==spec.pack: add_js(spec.link, spec.name)
+        for spec in wasm.values():
+            if spec.link!=spec.pack: js.pop(spec.pack, None)
+        return AttrDict(projects=projects, js=js, wasm=wasm, nested=nested, js_config=js_config)
 
 def _add_repo(ws, repo: str, location, extras) -> bool:
     "Append one personal entry unless either repo list already contains it."
@@ -312,15 +317,15 @@ def _wasm_installed(rustup, env=None):
     installed = subprocess.run([rustup, "target", "list", "--installed"], capture_output=True, text=True, env=env, check=True)
     return "wasm32-unknown-unknown" in installed.stdout.splitlines()
 
-def _setup_tools(ws: Workspace, env: dict) -> list[str]:
-    "Check workspace toolchain and sccache prerequisites, installing or configuring anything missing."
+def _setup_tools(ws: Workspace, env) -> list[str]:
+    "Install missing Rust, WebAssembly and JavaScript tools, adding new executables to env's PATH."
     run = partial(subprocess.run, env=env, check=True)
     which = lambda cmd: shutil.which(cmd, path=env.get("PATH", ""))
     def install(url, *cmd):
         script = run(["curl", "--proto", "=https", "--tlsv1.2", "-fsSL", url], stdout=subprocess.PIPE).stdout
         run(cmd, input=script)
     actions = []
-    has_rust = bool(_crate_dirs(ws.root))
+    has_rust = bool(ws._crate_dirs)
     members = ws.members
     if (members.wasm or (has_rust and not which("cargo"))) and not which("rustup"):
         if os.name == "nt": raise SystemExit("Install rustup from https://rustup.rs, then rerun ws-setup.")
@@ -338,7 +343,6 @@ def _setup_tools(ws: Workspace, env: dict) -> list[str]:
             run([cargo, "install", "sccache", "--locked"])
             actions.append("installed sccache")
         else: print("⚠️  cargo not found; install Rust first, then rerun ws-setup to install sccache.")
-    if has_rust and _CargoConfig(ws).sync_wrapper(env): actions.append("configured sccache")
     if not members.js: return actions
     if not which("vp"):
         if os.name == "nt": raise SystemExit("Install Vite+ from https://viteplus.dev, then rerun ws-setup.")
@@ -373,22 +377,21 @@ def ws_setup(
         Git(root.parent, raise_exc=True).clone(f'git@github.com:{repo}.git', str(root))
         venv = Venv(root/'.venv')
         bindir = venv.bin
-        env = venv.child_env()
-        run = partial(subprocess.run, cwd=root, env=env, check=True)
+        run = partial(subprocess.run, cwd=root, env=venv.child_env(), check=True)
         run(['uv', 'venv', '--python', python, str(venv.path)])
         venv.patch_activate()
-        run(['uv', 'pip', 'install', '--no-config', '--python', str(venv.python), 'pip', 'fastws-cli>=0.0.45'])
+        run(['uv', 'pip', 'install', '--no-config', '--python', str(venv.python), 'pip', 'fastws-cli>=0.0.56'])
         args = ['--repos-file', repos_file]
         if workers: args += ['--workers', str(workers)]
-        run([str(bindir/'ws-clone'), *args])
-        _setup_tools(Workspace(root, repos_file), env)
-        run([str(bindir/'ws-sync'), '--workspace', str(root), *args])
+        run([str(bindir/'ws-sync'), '--setup', '--workspace', str(root), *args])
         print(f'Workspace ready: {root}\n\nsource {shlex.quote(str(bindir/"activate"))}\ncd {shlex.quote(str(root))}')
         if (root/'aai-coding/SETUP.md').exists(): print('Then ask your coding agent to follow aai-coding/SETUP.md.')
         return
     if dest: raise SystemExit(f'Unexpected destination without repo: {dest}; use --workspace to target an existing workspace')
     ws = Workspace(workspace, repos_file)
-    actions = _setup_tools(ws, dict(os.environ))
+    env = dict(os.environ)
+    actions = _setup_tools(ws, env)
+    if ws._crate_dirs and _CargoConfig(ws).sync_wrapper(env): actions.append("configured sccache")
     if actions: print("Setup completed: " + ", ".join(actions))
     else: print(f"Workspace setup up to date: {ws.root}")
 
@@ -599,8 +602,8 @@ def _dependency_dirs(start: Path, graph: dict) -> set[Path]:
 
 def _build_selection(members, project: str|None):
     "Return the selected Python projects and JS packages, plus the workspace JS dependency graph."
-    py = members.projects
-    packages, js_graph = _js_graph(members)
+    py, packages = members.projects, members.js
+    js_graph = _js_graph(packages)
     if project is None: return py, packages, js_graph
     matches = {d for d,p in packages.items() if p.get('name') == project}
     target, names = canonicalize_name(project), {}
@@ -727,10 +730,6 @@ def _upgrade_stamp(root: Path, name: str, days: int, force: bool) -> Path|None:
     stamp = gitdir/name if gitdir.is_dir() else root/f".{name}"
     if force or not stamp.exists() or time.time() - stamp.stat().st_mtime > days*86400: return stamp
 
-def _crate_dirs(root: Path) -> list[Path]:
-    "Root dirs containing a Cargo.toml: the crate view of the workspace, independent of uv membership"
-    return [d for d in _project_dirs(root, "Cargo.toml") if not d.name.startswith((".", "_"))]
-
 def _read_manifests(dirs):
     manifests = {}
     for d in dirs:
@@ -738,16 +737,16 @@ def _read_manifests(dirs):
         except tomllib.TOMLDecodeError: continue
     return manifests
 
-def _cargo_deps(manifests, every=False):
-    "Yield crate names and specs from regular and build dependencies, including target tables. Add dev and workspace dependencies with `every=True`."
-    names = ("dependencies", "build-dependencies", "dev-dependencies")[:3 if every else 2]
-    for data in manifests:
-        tables = [section.get(key, {}) for section in (data, *data.get("target", {}).values()) for key in names]
-        if every: tables.append(data.get("workspace", {}).get("dependencies", {}))
-        for deps in tables:
-            for name, spec in deps.items():
-                if isinstance(spec, str): yield name, {"version": spec}
-                elif isinstance(spec, dict): yield spec.get("package", name), spec
+def _cargo_patches(deps, crates, *, git=False):
+    "Yield (source, name, path) for dependencies redirected to workspace checkouts."
+    for name, spec in deps.items():
+        source = "crates-io"
+        if isinstance(spec, dict):
+            name = spec.get("package", name)
+            if git and (url := spec.get("git")): source = url
+            elif {"path", "git", "registry", "workspace"} & spec.keys(): continue
+        elif not isinstance(spec, str): continue
+        if name in crates: yield source, name, crates[name]
 
 def _sccache_disk_dir() -> Path: return Path(d).expanduser() if (d := os.environ.get("SCCACHE_DIR")) else xdg_cache_home()/"sccache"
 
@@ -780,9 +779,6 @@ class _CargoConfig:
         self.before = self.config.read_text() if self.config.exists() else ""
         self.doc = tomllib.loads(self.before)
 
-    @cached_property
-    def crates(self): return _crate_dirs(self.root)
-
     @property
     def _wrapper(self): return self.doc.get("build", {}).get("rustc-wrapper")
 
@@ -811,14 +807,15 @@ class _CargoConfig:
 
     def _desired_patches(self):
         "Patch crates.io dependencies in roots and nested members unless they specify a path, Git source, alternate registry or workspace inheritance. Only root manifests supply Git patches."
-        roots = _read_manifests(self.crates)
+        roots = _read_manifests(self.ws._crate_dirs)
         members = (m for d,data in roots.items() for m in _project_dirs(d, "Cargo.toml", data.get("workspace", {}).get("members", [])) if m not in roots)
         manifests = roots | _read_manifests(members)
         crates = {pkg["name"]:d for d,data in manifests.items() if "name" in (pkg := data.get("package", {}))}
-        for name, spec in _cargo_deps(manifests.values(), every=True):
-            if name in crates and not {"path", "git", "registry", "workspace"} & spec.keys(): yield "crates-io", name, crates[name]
-        for name, spec in _cargo_deps(roots.values()):
-            if name in crates and (url := spec.get("git")): yield url, name, crates[name]
+        for d,data in manifests.items():
+            for section in (data, *data.get("target", {}).values()):
+                for k in ("dependencies", "build-dependencies"): yield from _cargo_patches(section.get(k, {}), crates, git=d in roots)
+                yield from _cargo_patches(section.get("dev-dependencies", {}), crates)
+            yield from _cargo_patches(data.get("workspace", {}).get("dependencies", {}), crates)
 
     def _patches(self):
         "Keep patches outside the workspace, even if a local crate has the same name."
@@ -849,12 +846,11 @@ class _CargoConfig:
         "Configure Cargo's rustc-wrapper without touching patches."
         current = self._wrapper
         legacy = self.dir/"rustc-wrapper", self.dir/"rustc-lock"
+        if current and current not in map(str, legacy) and Path(current).name.lower() not in ("sccache", "sccache.exe"): return False
+        for p in legacy: p.unlink(missing_ok=True)
         path_env = (env or os.environ).get("PATH")
         if not (sccache := shutil.which("sccache", path=path_env)):
             print("⚠️  sccache not found; Rust builds won't use compiler caching. Run ws-setup to install it.")
-        if current and current not in map(str, legacy) and Path(current).name.lower() not in ("sccache", "sccache.exe"): return False
-        for p in legacy: p.unlink(missing_ok=True)
-        if not sccache:
             if current: del self.doc["build"]["rustc-wrapper"]
             return False
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -912,26 +908,24 @@ def _yaml_load(path: Path):
 def _merge_shared(data: dict, shared: dict):
     for k,v in shared.items(): data[k] = data[k] | v if isinstance(v, dict) and isinstance(data.get(k), dict) else v
 
-def _rel_ws_path(root: Path, d: Path) -> str: return Path(os.path.relpath(d.resolve(), root.resolve())).as_posix()
-
 def _native_projects(projects):
     return [p for p in projects if p.is_native]
 
-def _wasm_package_spec(d, cfg, npm):
+def _wasm_package_spec(d, cfg, js):
     "Use the source checkout as the pnpm link when it exports the generated package under the same name."
     spec = cfg.get("wasm-package")
     if spec is None: return None
     if not isinstance(spec, dict) or not isinstance(spec.get("name"), str) or not spec["name"] or not isinstance(spec.get("path"), str) or not spec["path"]:
         raise SystemExit(f"{d/'pyproject.toml'}: `[tool.fastws].wasm-package` requires non-empty `name` and `path` strings.")
     name, pack = spec["name"], (d/spec["path"]).resolve()
-    return AttrDict(name=name, pack=pack, link=d if npm.get(d, {}).get("name")==name else pack)
+    return AttrDict(name=name, pack=pack, link=d if js.get(d, {}).get("name")==name else pack)
 
 def _js_package_specs(d: Path, cfg) -> list[Path]:
     "Explicit nested JS package dirs from `[tool.fastws].js-packages`."
     specs = cfg.get("js-packages", [])
     if not isinstance(specs, list) or not all(isinstance(s, str) and s for s in specs):
         raise SystemExit(f"{d/'pyproject.toml'}: `[tool.fastws].js-packages` must be a list of package paths.")
-    return [(d/s).resolve() for s in specs if (d/s/"package.json").is_file()]
+    return [(d/s).resolve() for s in specs]
 
 _VP_AGE_EXCLUDES = (
     ("vite-plus", ("vite-plus", "@voidzero-dev/vite-plus-*")),
@@ -995,7 +989,7 @@ class _JsConfig:
             if isinstance(paths := config.get('packages'), list): self.patterns = paths
 
     def sync(self, members, toolchain):
-        rels = [_rel_ws_path(self.root, d) for d in members]
+        rels = [d.relpath(self.root).as_posix() for d in members]
         data, added, removed = merge_pnpm_workspace(self.data, rels, self.root, self.shared, toolchain)
         yaml_text = yaml.safe_dump(data, sort_keys=False)
         if yaml_text != self.before: self.path.write_text(yaml_text)
@@ -1008,18 +1002,11 @@ class _JsConfig:
         if rendered != before: path.write_text(rendered)
         return added, removed
 
-def _js_graph(members):
-    "Package manifests and local build dependencies, keyed by package directory."
-    wasm_by_dir = {w.link: w.name for w in members.wasm.values()}
-    packages = {}
-    for d in members.js:
-        if d in members.npm: packages[d] = members.npm[d]
-        elif (path := d/"package.json").is_file(): packages[d] = json.loads(path.read_text())
-        elif d in wasm_by_dir: packages[d] = {"name": wasm_by_dir[d]}
+def _js_graph(packages):
+    "Local build dependencies, keyed by package directory."
     names = {data["name"]: d for d,data in packages.items() if data.get("name")}
-    graph = {d: {names[n] for key in ("dependencies", "devDependencies", "optionalDependencies")
+    return {d: {names[n] for key in ("dependencies", "devDependencies", "optionalDependencies")
         for n in data.get(key, {}) if n in names} for d,data in packages.items()}
-    return packages, graph
 
 def _check_wasm_toolchain():
     "Require rustup's compiler proxies and the `wasm32-unknown-unknown` target."
@@ -1077,7 +1064,7 @@ def _run_quiet(cmd: list[str], cwd: Path):
 
 def _build_js(root: Path, build_workers: int, *, dirs: list[Path] = None):
     "Run workspace JavaScript `build` scripts in topological order via pnpm."
-    selection = ["-r"] if dirs is None else [arg for d in dirs for arg in ("--filter", f"{{{_rel_ws_path(root, d)}}}...")]
+    selection = ["-r"] if dirs is None else [arg for d in dirs for arg in ("--filter", f"{{{d.relpath(root).as_posix()}}}...")]
     _run_quiet(["pnpm", *selection, "--if-present", f"--workspace-concurrency={build_workers}", "run", "build"], root)
 
 """## Syncing and membership"""
@@ -1100,9 +1087,9 @@ def _sync_projects(ws, workers, upgrade, build_workers):
 
     py_stamp = _upgrade_stamp(root, "fastws-upgraded", 1, upgrade)
     cargo_stamp = _upgrade_stamp(root, "fastws-cargo-upgraded", 7, upgrade)
-    if cargo_stamp and cargo.crates:
+    if cargo_stamp and ws._crate_dirs:
         _rustup_update(root)
-        _cargo_update(cargo.crates, workers)
+        _cargo_update(ws._crate_dirs, workers)
     venv = Venv.active(root, required=bool(projects))
     if projects: venv.install(root, projects, upgrade=bool(py_stamp))
     if venv: venv.write_pytest_pth()
@@ -1122,6 +1109,7 @@ async def ws_sync(
     workers: int = 64,  # Number of parallel clone, pull and dependency-update workers
     upgrade: bool = False,  # Force the once-daily dependency upgrade pass
     build_workers: int = os.cpu_count() or 1,  # Concurrent projects per build phase; defaults to CPU count
+    setup: bool = False,  # Install missing toolchains and sccache after pulling projects, before building
 ):
     "Pull the workspace baseline, clone missing shared/local repos, then pull projects and sync; upgrade Python deps daily and Rust toolchain/Cargo deps weekly."
     with _cli_errors():
@@ -1131,8 +1119,15 @@ async def ws_sync(
         await _clone_repos(ws.entries, workers)
         dirs = list(ws.repos.values())
         merged = await _pull_changed(dirs, workers=workers)
-        try: _sync_projects(ws, workers, upgrade, build_workers)
-        finally: _warn_merged(merged)
+        path = os.environ.get('PATH')
+        try:
+            if setup: _setup_tools(ws, os.environ)
+            _sync_projects(ws, workers, upgrade, build_workers)
+        finally:
+            if setup:
+                if path is None: os.environ.pop('PATH', None)
+                else: os.environ['PATH'] = path
+            _warn_merged(merged)
         if (idx := _code_index(root, optional=True)) is not None: idx.update(dirs)
 
 @call_parse

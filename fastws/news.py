@@ -78,18 +78,18 @@ async def _summarize(repo, evidence, model, max_chars):
     if not summary: raise ValueError('Model returned no summary')
     return summary
 
-async def _repo_news(job, end, commits, model, max_chars):
+async def _repo_news(job, api, end, commits, model, max_chars):
     repo, path, since = job
     if not isinstance(since, datetime): since = _date(since)
     owner, name = repo_details(repo)
-    api, g = GhApi(owner=owner, repo=name), Git(path, sync=False, raise_exc=True)
+    g = Git(path, sync=False, raise_exc=True)
     if commits:
-        branch = await api.default_branch()
+        branch = await api.default_branch(owner=owner, repo=name)
         ref = f'refs/remotes/origin/{branch}'
         await g.fetch('--quiet', 'origin', f'+refs/heads/{branch}:{ref}')
         info, evidence = await _commit_context(g, ref, since, end)
     else:
-        releases = [r async for page in paged(api.repos.list_releases, per_page=100) for r in page]
+        releases = [r async for page in paged(api.repos.list_releases, owner=owner, repo=name, per_page=100) for r in page]
         info, evidence = await _release_context(g, releases, since, end)
     if not evidence: return ''
     summary = await _summarize(repo, evidence, model, max_chars)
@@ -146,7 +146,7 @@ async def ws_news(
         saved = state.setdefault('commits' if commits else 'releases', {})
 
     jobs = [(repo, path, saved.get(repo.casefold(), start)) for repo, path in entries]
-    results = parallel_async_gen(_repo_news, jobs, end, commits, model or sonn, max_chars, n_workers=workers, return_exceptions=True)
+    results = parallel_async_gen(_repo_news, jobs, GhApi(), end, commits, model or sonn, max_chars, n_workers=workers, return_exceptions=True)
     failed = await _report_news(jobs, results, saved if since_last else None, end.isoformat())
     if since_last:
         with atomic_save(checkpoint, mode='w') as f: json.dump(state, f, indent=2)
