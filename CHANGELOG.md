@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.0.56
+
+### New Features
+
+- Install missing workspace tools during ws-sync --setup ([#88](https://github.com/AnswerDotAI/fastws/pull/88)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.55
 
 ### Bug Fixes
