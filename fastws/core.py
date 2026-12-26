@@ -446,11 +446,8 @@ def _dir_rows(files):
     return [_review_row(d, 'Dir') for d in sorted(dirs, key=_review_order)]
 
 def _print_table(rows):
-    if not rows: return
-    def fmt(v): return f'{v:,}' if isinstance(v, int) else v
-    table = [list(rows[0])] + [list(map(fmt, row.values())) for row in rows]
-    widths = [max(map(len,col)) for col in zip(*table)]
-    for line in table: print('  '.join(s.ljust(w) if i==0 else s.rjust(w) for i,(s,w) in enumerate(zip(line,widths))).rstrip())
+    from codefacts import format_table
+    if rows: print(format_table([list(rows[0]), *map(dict.values, rows)]))
 
 async def _branch_line(d: Path, root: Path, expected: str) -> str:
     label = _repo_label(d, root)
