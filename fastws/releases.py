@@ -47,7 +47,7 @@ async def check_releases(
     """
     ws = Workspace(workspace, repos_file)
     repos = _release_repos(ws, project, nodeps)
-    res = await parallel_async(check_release, repos, skip=_skip_pats(skip, ws), return_exceptions=True)
+    res = await parallel_async(_check_release, repos, GhApi(), _skip_pats(skip, ws), return_exceptions=True)
     return ReleaseReport(zip(repos.values(), res))
 
 def _release_repos(ws, project, nodeps):
@@ -86,11 +86,14 @@ async def check_release(
     skip=None, # Extra start-of-message regex, list of regexes, or precompiled `re.Pattern` list to ignore
 )->list[str]|None: # First lines of commits on the default branch since the newest release, or `None` when the repo has no releases
     "Return unreleased commit summaries for one GitHub repository."
-    api = GhApi(*repo_details(repo, default_owner='AnswerDotAI'))
-    tag = _newest_tag(await api.repos.list_releases(per_page=100))
+    return await _check_release(repo, GhApi(), skip)
+
+async def _check_release(repo, api, skip):
+    owner, name = repo_details(repo, default_owner='AnswerDotAI')
+    tag = _newest_tag(await api.repos.list_releases(owner, name, per_page=100))
     if tag is None: return None
-    branch = await api.default_branch()
-    cmp = await api.repos.compare_commits(basehead=f"{tag}...{branch}")
+    branch = await api.default_branch(owner=owner, repo=name)
+    cmp = await api.repos.compare_commits(owner, name, f"{tag}...{branch}")
     pats = skip if skip and isinstance(skip[0], re.Pattern) else _skip_pats(skip)
     headlines = (c.commit["message"].splitlines()[0] for c in cmp.commits)
     return [m for m in headlines if not any(p.match(m) for p in pats)]

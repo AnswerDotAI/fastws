@@ -130,7 +130,9 @@ ws-setup AnswerDotAI/private-ws ~/aai-ws --workers 8
 ws-setup owner/workspace ~/my-workspace --python 3.13
 ```
 
-With `repo` and `dest`, `ws-setup` clones the workspace repo into a new directory (which must not exist, including as an empty directory or symlink), creates its `.venv`, installs `pip` and `fastws`, configures `<venv>/bin/activate` to clear inherited constraints and prior venv `PATH` entries, clones the workspace repos, installs any missing Rust/WebAssembly/JavaScript prerequisites and `sccache` config, and runs that environment's `ws-sync`. It targets the new environment even when another workspace or uv tool environment is already active, and never changes shell startup files or harness settings. A failed step leaves the checkout in place for inspection.
+With `repo` and `dest`, `ws-setup` clones the workspace repo, creates its `.venv`, installs `pip` and `fastws`, then runs that environment's `ws-sync --setup`. The destination must not exist, even as an empty directory or symlink. A failed step leaves the checkout in place for inspection.
+
+The new environment's activation script clears inherited constraints and prior venv `PATH` entries. Setup uses the new environment even if another workspace or uv tool environment is active. It doesn't change your shell startup files or harness settings.
 
 With no `repo`, `ws-setup` inspects the existing workspace and completes any missing steps idempotently: installing `rustup` and `wasm32-unknown-unknown` when Rust/WebAssembly packages are present, installing and configuring local-disk `sccache`, and installing Vite+ (`vp`) and enabling its managed `node`/`pnpm` shims when JavaScript packages are present.
 
@@ -312,14 +314,18 @@ Syncing proceeds in this order:
 1. Pull the workspace repo if it has an upstream, using its normal Git pull configuration. A failed pull stops the sync. fastws does not stash or discard local changes.
 2. Read the updated shared and local lists and clone missing repos. Clone failures stop the sync before installation.
 3. Pull project updates, using the same changed-origin check as `ws-pull`.
-4. Update workspace metadata and install the projects.
-5. Refresh the [code index](#ws-index) if `codefacts` is installed.
+4. With `--setup`, install missing toolchains and `sccache` for the updated projects. Without this flag, sync checks prerequisites without installing them.
+5. Update workspace metadata and install the projects.
+6. Refresh the [code index](#ws-index) if `codefacts` is installed.
 
 By default, `ws-sync` locates the workspace root by walking the current directory and its ancestors for `repos.txt`, `repos-local.txt`, or `fastws.toml`, falling back to the active `VIRTUAL_ENV` parent.
 
 For each repo in `repos.txt` or `repos-local.txt`, `ws-sync` looks for a single Python project in the checkout's root `pyproject.toml`. It skips `exclude` matches in `fastws.toml` and projects with a missing or placeholder `[project].name`. It never searches subdirectories for Python projects or creates a workspace `pyproject.toml` or `uv.lock`.
 
-Each sync regenerates Cargo overrides in the workspace's `.cargo/config.toml`. `[patch.crates-io]` gets an entry for each local crate, including nested Cargo workspace members, that some local manifest requires from crates.io: by version alone, without `path`, `git` or `workspace`, in any dependency table or `[workspace.dependencies]`. Git dependencies that name local crates get entries under the matching URL. Builds under the workspace root use these local checkouts. Entries pointing outside the root and other configuration sections are preserved.
+Each sync regenerates Cargo overrides in the workspace's `.cargo/config.toml`, preserving entries outside the root and unrelated settings.
+
+- For crates.io, Fastws checks all dependency tables, including `[workspace.dependencies]` and nested members. A version requirement without `path`, `git`, `registry` or `workspace` adds the matching local crate to `[patch.crates-io]`.
+- For Git, Fastws patches only regular and build dependencies in root manifests, including target-specific tables. It maps the Git URL to the matching local checkout.
 
 Sync also defaults `[term] quiet = true` in that file to suppress routine Cargo output and warnings. An explicit `quiet = false` is preserved.
 
