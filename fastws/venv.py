@@ -1,5 +1,5 @@
 "Python virtual environments used by workspace and Cargo installs."
-import importlib.metadata, importlib.util, json, os, subprocess, sys, tomllib, urllib.parse, urllib.request
+import importlib.metadata, json, os, subprocess, sys, tomllib, urllib.parse, urllib.request
 from fastcore.xtras import Path, read_config_file, write_if_changed
 
 _CLEAN_ENV_VARS = ("UV_PROJECT_ENVIRONMENT", "UV_PROJECT", "UV_WORKING_DIR", "UV_CONSTRAINT", "PIP_CONSTRAINT", "PYTHONNOUSERSITE", "RUSTYGATE_ENV_DIR", "JUPYGATE_ENV_DIR")
@@ -87,11 +87,10 @@ class Venv:
         if upgrade: cmd.append("-U")
         if (overrides := root/"overrides.txt").is_file(): cmd += ["--overrides", str(overrides)]
         backend_pkgs = sorted({p.name for p in projects if p.backend == "fastws.build_backend"})
-        if backend_pkgs:
-            use_no_iso = self.path == Path(sys.prefix).resolve() and importlib.util.find_spec("maturin") is not None
-            for pkg in backend_pkgs:
-                cmd += ["--config-settings-package", f"{pkg}:{METADATA_ONLY}=1"]
-                if use_no_iso: cmd += ["--no-build-isolation-package", pkg]
+        use_no_iso = self.path == Path(sys.prefix).resolve()
+        for pkg in backend_pkgs:
+            cmd += ["--config-settings-package", f"{pkg}:{METADATA_ONLY}=1"]
+            if use_no_iso: cmd += ["--no-build-isolation-package", pkg]
         # uv forces a reinstall for each source tree passed directly on the command line.
         return subprocess.run(cmd + ["-r", "-"], input="".join(f"-e {spec}\n" for spec in specs), text=True, cwd=root, check=True)
 

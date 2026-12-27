@@ -110,7 +110,7 @@ def test_rustc_wrapper_preserves_custom_and_migrates_legacy(tmp_path):
     old_wrap, legacy, wrap = tmp_path/'.cargo'/'rustc-wrapper', tmp_path/'.cargo'/'rustc-lock', tmp_path/'wrap'
     config.parent.mkdir()
     config.write_text(f'[build]\nrustc-wrapper = "{wrap}"\n')
-    core._CargoConfig(core.Workspace(tmp_path)).sync_wrapper()
+    core.Workspace(tmp_path).cargo.sync_wrapper()
     assert core.tomllib.loads(config.read_text())['build']['rustc-wrapper'] == str(wrap)
     assert not script.exists()
 
@@ -124,7 +124,7 @@ def test_rustc_wrapper_preserves_custom_and_migrates_legacy(tmp_path):
     old_wrap.write_text('#!/bin/sh\n')
     (tmp_path/'.cargo'/'sccache.toml').write_text('[cache.multilevel]\nchain = ["disk", "s3"]\n[cache.disk]\ndir = "/tmp/sc"\n[cache.s3]\nbucket = "old"\n')
     config.write_text(f'[build]\nrustc-wrapper = "{old_wrap}"\n')
-    core._CargoConfig(core.Workspace(tmp_path)).sync_wrapper(env={'PATH': str(fake_bin)})
+    core.Workspace(tmp_path).cargo.sync_wrapper(env={'PATH': str(fake_bin)})
     assert not legacy.exists() and not old_wrap.exists()
     assert config.read_toml() == {'build': {'rustc-wrapper': str(script)}}
     assert subprocess.run([str(script), 'hi'], capture_output=True, text=True, check=True).stdout == f'conf={tmp_path/".cargo/sccache.toml"} args=hi'
@@ -134,7 +134,7 @@ def test_rustc_wrapper_preserves_custom_and_migrates_legacy(tmp_path):
     # Upgrades bare sccache path to wrapper script when workspace sccache.toml exists
     script.unlink()
     config.write_text(f'[build]\nrustc-wrapper = "{sc}"\n')
-    core._CargoConfig(core.Workspace(tmp_path)).sync_wrapper(env={'PATH': str(fake_bin)})
+    core.Workspace(tmp_path).cargo.sync_wrapper(env={'PATH': str(fake_bin)})
     assert core.tomllib.loads(config.read_text())['build']['rustc-wrapper'] == str(script)
     assert script.exists()
 
@@ -190,7 +190,8 @@ gone = {{ path = "{root.as_posix()}/gone" }}
 
 [unstable]
 checksum-freshness = true''')
-    added, removed = core.cargo_setup(root, root_dir=True)
+    cargo = core.Workspace(root).cargo
+    added, removed = cargo.sync(root_dir=True)
     data = config.read_toml()
     assert "https://example.com/nested" not in data['patch']
     cio = data['patch']['crates-io']
@@ -202,7 +203,8 @@ checksum-freshness = true''')
     assert data['term']['quiet'] is False and data['build']['rustc-wrapper'] == 'custom'  # other sections untouched
     assert set(added) == {'family', 'family-sub', 'helper'} and removed == ['gone']
     assert data['unstable'] == {'root-dir': str(root), 'checksum-freshness': True}
-    assert core.cargo_setup(root) == ([], [])
+    os.utime(config, (0,0))
+    assert cargo.sync() == ([], []) and config.stat().st_mtime_ns == 0
 
 
 def test_sync_ws_pnpm_workspace_and_package_json():
@@ -236,13 +238,11 @@ def test_sync_ws_pnpm_workspace_and_package_json():
     assert out['devDependencies'] == {'keep': '1', 'vite-plus': '1.7.0'}
 
 
-def test_parse_remote_merged_pr():
-    assert core._parse_remote("abc", "main") == ("abc", None)
-    assert core._parse_remote(None, "main") == (None, None)
-    pr = lambda state: {"number": 42, "state": state, "baseRefName": "main"}
-    mk = lambda default, oid, nodes: {"defaultBranchRef": {"name": default} if default else None,
-        "ref": {"target": {"oid": oid}} if oid else None, "pullRequests": {"nodes": nodes}}
-    assert core._parse_remote(mk("main", "abc", [pr("MERGED")]), "main") == ("abc", None)
-    assert core._parse_remote(mk("main", "abc", [pr("OPEN")]), "feat") == ("abc", None)
-    assert core._parse_remote(mk("main", None, [pr("MERGED")]), "feat") == (None, pr("MERGED"))
-    assert core._parse_remote(mk(None, None, [pr("MERGED")]), "feat") == (None, None)
+def test_pull_plan():
+    pr = dict(number=42, state="MERGED", baseRefName="main")
+    def remote(oid, pull=pr, default="main"): return core.AttrDict(default=default, oid=oid, pr=pull)
+    plan = core._pull_plan([("current", "main", "abc", remote("abc")),
+                            ("behind", "feat", "abc", remote("def", pr|dict(state="OPEN"))),
+                            ("deleted", "feat", "abc", remote(None)),
+                            ("unknown", "feat", "abc", remote(None, default=None))])
+    assert plan == (["behind", "unknown"], [("deleted", "feat", 42, "main")])
