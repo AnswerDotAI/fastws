@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.0.58
+
+### New Features
+
+- Use workspace Cargo settings for updates and look up branch tips through GhApi ([#90](https://github.com/AnswerDotAI/fastws/pull/90)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.57
 
 ### Breaking Changes
