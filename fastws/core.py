@@ -27,12 +27,11 @@ import tomllib, yaml
 from .cargo import Project, ConfigError, _cargo_command
 from .venv import Venv
 
-def _is_repo_line(line):
-    return bool(line.strip()) and not line.lstrip().startswith('#')
+def _is_repo_line(line): return bool(line.strip()) and not line.lstrip().startswith('#')
 
-def parse_repo_lines(text: str) -> list[str]:
-    "Non-empty, non-comment lines from a repos list."
-    return [line.strip() for line in text.splitlines() if _is_repo_line(line)]
+def _line_key(line):
+    "Return the normalized repository name, or `None` for a blank line or comment."
+    if _is_repo_line(line): return _repo_key(_parse_repo_line(line)[0])
 
 # chkstyle: ignore
 def _parse_repo_line(line: str) -> tuple[str, str|None, set[str]]:
@@ -46,22 +45,20 @@ def _parse_repo_line(line: str) -> tuple[str, str|None, set[str]]:
     return repo, location, {canonicalize_name(e) for e in extras.split(',')} if extras else set()
 
 def parse_repo_entries(sources: list, root: Path) -> list:
-    "Merge `(label, lines)` repo sources against `root`, unioning extras and rejecting conflicting checkout locations."
+    "Merge `(label, lines)` repo lists under `root`. Skip blanks and comments, combine extras and reject conflicting locations."
     res, locations = {}, {}
     for label, lines in sources:
         for line in lines:
+            if not _is_repo_line(line): continue
             repo, loc, extras = _parse_repo_line(line)
             key = _repo_key(repo)
-            if key in res:
-                res[key][2].update(extras)
-                if loc is None: continue
             d = root/Path(loc).expanduser() if loc else root/_repo_dir(repo)
-            resolved = d.resolve()
-            if key in res and res[key][1].resolve() != resolved: raise SystemExit(f'Conflicting locations for {repo} in {label}')
-            if resolved in locations and locations[resolved] != key:
-                raise SystemExit(f'Checkout location {d} is shared by {repo} and {locations[resolved]}')
-            res.setdefault(key, (repo, d, extras))
-            locations[resolved] = key
+            _,first,merged = res.setdefault(key, (repo, d, set()))
+            merged.update(extras)
+            resolved = first.resolve()
+            if loc and d.resolve()!=resolved: raise SystemExit(f'Conflicting locations for {repo} in {label}')
+            if (owner:=locations.setdefault(resolved, key))!=key:
+                raise SystemExit(f'Checkout location {d} is shared by {repo} and {owner}')
     return list(res.values())
 
 def _repo_dir(repo: str) -> str: return repo.split("/")[-1]
@@ -127,7 +124,7 @@ class Workspace:
     @cached_property
     def entries(self) -> list[tuple[str, Path, set[str]]]:
         "Shared and personal entries in list order, with extras merged per checkout."
-        return parse_repo_entries([(str(p), parse_repo_lines(p.read_text())) for p in self.files if p.exists()], self.root)
+        return parse_repo_entries([(p, p.readlines()) for p in self.files if p.exists()], self.root)
 
     @cached_property
     def repos(self) -> dict[str, Path]: return {repo:d for repo,d,_ in self.entries}
@@ -165,14 +162,14 @@ class Workspace:
             d = d.resolve()
             if d not in js:
                 path = d/"package.json"
-                if path.is_file(): js[d] = json.loads(path.read_text())
+                if path.is_file():
+                    js[d] = json.loads(path.read_text())
+                    for sub in _project_dirs(d, members=_workspace_patterns(js[d], path)): add_js(sub)
                 elif name: js[d] = {"name": name}
             return js.get(d)
 
         roots = [*local, *_project_dirs(root, members=js_config.patterns), *listed]
-        for d in dict.fromkeys(roots):
-            if (data := add_js(d)) is not None:
-                for sub in _project_dirs(d, members=_workspace_patterns(data, d/"package.json")): add_js(sub)
+        for d in dict.fromkeys(roots): add_js(d)
 
         wasm, nested = {}, {}
         for d in repos:
@@ -203,8 +200,8 @@ def _add_repo(ws, repo: str, location, extras) -> bool:
 def _remove_from_repos_file(path: Path, keys: set[str]):
     "Drop all matching entries in one pass, retaining the other lines verbatim."
     if not path.exists(): return
-    with path.open(newline='') as f: lines = f.readlines()
-    kept = [l for l in lines if not _is_repo_line(l) or _repo_key(_parse_repo_line(l)[0]) not in keys]
+    lines = path.readlines(newline='')
+    kept = [line for line in lines if _line_key(line) not in keys]
     if len(kept) != len(lines): path.write_text(''.join(kept), newline='')
 
 def _project(d: Path, extras=()) -> Project|None:
@@ -265,20 +262,18 @@ async def _remote_heads(refs) -> list[tuple[str|None, dict|None]]:
     return [_parse_remote(r, b) for (_, b, _), r in zip(refs, res)]
 
 async def _changed_dirs(dirs: list[Path]) -> tuple[list[Path], list[tuple[Path, str, int, str]]]:
-    "Dirs whose GitHub origin has moved past the local tracking ref (plus unchecked dirs), and merged-PR warnings."
+    "Dirs whose GitHub branch differs from HEAD or couldn't be checked, and merged-PR warnings."
     async def info(d):
         try:
             g = Git(d, sync=False, raise_exc=True)
             spec = _parse_github_repo(await g.remote("get-url", "origin"))
             branch = await g.current_branch
             if not spec or not branch: return None
-            local = await g.rev_parse(f"origin/{branch}", mute_errors=True, raise_exc=False)
             dref = await g.symbolic_ref("--short", "refs/remotes/origin/HEAD", mute_errors=True, raise_exc=False)
             default = str(dref).removeprefix("origin/") if dref else ""
-            return (spec, branch, str(local) or None, branch != default)
+            return (spec, branch, await g.head_sha, branch != default)
         except Exception: return None
-    infos = [None]*len(dirs)
-    async for i, r in parallel_async_gen(info, dirs, n_workers=32): infos[i] = r
+    infos = await parallel_async(info, dirs, n_workers=32)
     known = [(d, i) for d, i in zip(dirs, infos) if i]
     unknown = [d for d, i in zip(dirs, infos) if not i]
     if not known: return dirs, []
@@ -305,55 +300,55 @@ def _prepend_path(env: dict, *dirs: Path):
     add = [str(d) for d in dirs if d.is_dir() and str(d) not in cur]
     if add: env["PATH"] = os.pathsep.join(add + cur)
 
-_RUST_SHIMS = ("rustc", "cargo")
-_VP_SHIMS = ("node", "pnpm")
+def _workspace_tools(ws, env):
+    return _check_tools(wasm=ws.members.wasm, js=ws.members.js, rust=ws._crate_dirs, install_env=env)
 
-def _unmanaged(manager, tools, which=shutil.which):
-    for tool in tools:
-        path = which(tool)
-        if not path or not os.path.samefile(path, manager): yield tool, path
-
-def _wasm_installed(rustup, env=None):
-    installed = subprocess.run([rustup, "target", "list", "--installed"], capture_output=True, text=True, env=env, check=True)
-    return "wasm32-unknown-unknown" in installed.stdout.splitlines()
-
-def _setup_tools(ws: Workspace, env) -> list[str]:
-    "Install missing Rust, WebAssembly and JavaScript tools, adding new executables to env's PATH."
+def _check_tools(*, wasm=False, js=False, rust=False, install_env=None):
+    "Check selected toolchains, installing missing tools only when given a setup environment."
+    setup = install_env is not None
+    env = install_env if setup else os.environ
     run = partial(subprocess.run, env=env, check=True)
-    which = lambda cmd: shutil.which(cmd, path=env.get("PATH", ""))
+    def which(cmd): return shutil.which(cmd, path=env.get("PATH", ""))
     def install(url, *cmd):
         script = run(["curl", "--proto", "=https", "--tlsv1.2", "-fsSL", url], stdout=subprocess.PIPE).stdout
         run(cmd, input=script)
+    def check_shims(cmd, *tools):
+        if not (manager := which(cmd)): raise SystemExit(f"{cmd} not found. Run ws-setup to install it.")
+        def unmanaged():
+            for tool in tools:
+                path = which(tool)
+                if not path or not os.path.samefile(path, manager): yield tool, path
+        if setup and cmd == "vp" and any(unmanaged()):
+            run([manager, "env", "on"])
+            actions.append("enabled Vite+ managed shims")
+        for tool,path in unmanaged():
+            raise SystemExit(f"{tool} resolves to {path or 'nothing'} rather than {cmd}. Put {Path(manager).parent} first on PATH and rerun ws-setup.")
+        return manager
     actions = []
-    has_rust = bool(ws._crate_dirs)
-    members = ws.members
-    if (members.wasm or (has_rust and not which("cargo"))) and not which("rustup"):
+    if setup and (wasm or (rust and not which("cargo"))) and not which("rustup"):
         if os.name == "nt": raise SystemExit("Install rustup from https://rustup.rs, then rerun ws-setup.")
         install("https://sh.rustup.rs", "sh", "-s", "--", "-y", "--default-toolchain", "stable")
         _prepend_path(env, Path(env.get("CARGO_HOME", Path.home()/".cargo"))/"bin")
         actions.append("installed rustup (stable)")
-    if members.wasm and (rustup := which("rustup")):
-        for tool, path in _unmanaged(rustup, _RUST_SHIMS, which):
-            print(f"⚠️  {tool} resolves to {path or 'nothing'} rather than rustup; put $HOME/.cargo/bin first on PATH.")
-        if not _wasm_installed(rustup, env):
+    if wasm:
+        rustup = check_shims("rustup", "rustc", "cargo")
+        targets = run([rustup, "target", "list", "--installed"], capture_output=True, text=True)
+        if "wasm32-unknown-unknown" not in targets.stdout.splitlines():
+            if not setup: raise SystemExit("WebAssembly builds require the wasm32-unknown-unknown Rust target. Run ws-setup to install it.")
             run([rustup, "target", "add", "wasm32-unknown-unknown"])
             actions.append("added wasm32-unknown-unknown target")
-    if has_rust and not which("sccache"):
+    if setup and rust and not which("sccache"):
         if cargo := which("cargo"):
             run([cargo, "install", "sccache", "--locked"])
             actions.append("installed sccache")
         else: print("⚠️  cargo not found; install Rust first, then rerun ws-setup to install sccache.")
-    if not members.js: return actions
-    if not which("vp"):
+    if not js: return actions
+    if setup and not which("vp"):
         if os.name == "nt": raise SystemExit("Install Vite+ from https://viteplus.dev, then rerun ws-setup.")
         install("https://vite.plus", "bash")
         _prepend_path(env, Path.home()/".vite-plus/bin", Path.home()/".local/bin")
         actions.append("installed Vite+ (vp)")
-    if (vp := which("vp")) and any(_unmanaged(vp, _VP_SHIMS, which)):
-        run([vp, "env", "on"])
-        actions.append("enabled Vite+ managed shims")
-        for tool, path in _unmanaged(vp, _VP_SHIMS, which):
-            print(f"⚠️  {tool} still resolves to {path or 'nothing'} rather than vp; put Vite+'s bin dir first on PATH (e.g. ~/.config/vite-plus/env).")
+    check_shims("vp", "node", "pnpm")
     return actions
 
 """## Setup, cloning, and status"""
@@ -390,7 +385,7 @@ def ws_setup(
     if dest: raise SystemExit(f'Unexpected destination without repo: {dest}; use --workspace to target an existing workspace')
     ws = Workspace(workspace, repos_file)
     env = dict(os.environ)
-    actions = _setup_tools(ws, env)
+    actions = _workspace_tools(ws, env)
     if ws._crate_dirs and _CargoConfig(ws).sync_wrapper(env): actions.append("configured sccache")
     if actions: print("Setup completed: " + ", ".join(actions))
     else: print(f"Workspace setup up to date: {ws.root}")
@@ -475,7 +470,7 @@ async def ws_pull(
     workers: int = 64,  # Number of parallel workers
     workspace: str = "",  # Workspace root; defaults to active venv parent when available
 ):
-    "Pull updates for repos whose GitHub origin has moved (all repos when that can't be checked)."
+    "Pull repos whose HEAD differs from the branch tip on GitHub or can't be checked."
     ws = Workspace(workspace, repos_file)
     _warn_merged(await _pull_changed(list(ws.repos.values()), workers))
 
@@ -691,7 +686,7 @@ def ws_build(
     sdists = _sdists_by_pkg(out_path) if py else {}
     tarballs = _npm_dists_by_pkg(out_path) if packages else {}
     if selected_wasm:
-        _check_wasm_toolchain()
+        _check_tools(wasm=True)
         with _cli_errors(): _build_native_and_wasm(_native_projects(selected_wasm), selected_wasm, workers)
     npm = dict(packages)
     for w in selected_wasm.values():
@@ -708,7 +703,7 @@ def ws_build(
         return [a for a in artifacts if a.stale(mtime, inputs)]
 
     todo = stale()
-    if todo and (build_dirs or any(a.npm for a in todo)): _check_vp()
+    if todo and (build_dirs or any(a.npm for a in todo)): _check_tools(js=True)
     if todo and build_dirs:
         with _cli_errors(): _build_js(root, workers, dirs=build_dirs if project else None)
         todo = stale()
@@ -947,6 +942,11 @@ def _vp_overrides(data, shared, toolchain):
         else: ov[wildcard] = prefix+version
     if ov or "overrides" in data: data["overrides"] = ov
 
+def _package_selectors(data, root):
+    "Keep globs and external paths. Local literals in generated YAML are outputs, not declarations."
+    root = root.resolve()
+    return [p for p in data.get('packages') or [] if any(c in p for c in '*?[') or not (root/p).resolve().is_relative_to(root)]
+
 def merge_pnpm_workspace(data: dict, member_rels: list[str], root: Path, shared: dict = None,
     toolchain: dict[str, str] = None) -> tuple[dict, list[str], list[str]]:
     "Merge workspace packages, Vite+ toolchain overrides, and shared pnpm-workspace settings; return `(updated, added, removed)`."
@@ -962,8 +962,7 @@ def merge_pnpm_workspace(data: dict, member_rels: list[str], root: Path, shared:
         ex = [p for k, pats in _VP_AGE_EXCLUDES if toolchain.get(k) for p in pats]
         if toolchain.get("vite-plus-core") and not toolchain.get("vite-plus"): ex.append("@voidzero-dev/vite-plus-core")
         if ex: data["minimumReleaseAgeExclude"] = ex + [e for e in (data.get("minimumReleaseAgeExclude") or []) if e not in ex]
-    root = root.resolve()
-    kept = [e for e in data.get("packages") or [] if any(c in e for c in "*?[") or not (root/e).resolve().is_relative_to(root)]
+    kept = _package_selectors(data, root)
     new = dict.fromkeys([*kept, *member_rels])
     data["packages"] = list(new)
     return data, [k for k in new if k not in cur], [k for k in cur if k not in new]
@@ -984,9 +983,8 @@ class _JsConfig:
         shared_text, self.shared = _yaml_load(root/'pnpm-workspace.shared.yaml')
         self.package_shared = root/'package.json.shared'
         self.configured = self.before is not None or shared_text is not None or self.package_shared.exists()
-        self.patterns = []
-        for config in (self.data, self.shared):
-            if isinstance(paths := config.get('packages'), list): self.patterns = paths
+        self.patterns = self.shared.get('packages')
+        if not isinstance(self.patterns, list): self.patterns = _package_selectors(self.data, root)
 
     def sync(self, members, toolchain):
         rels = [d.relpath(self.root).as_posix() for d in members]
@@ -1007,21 +1005,6 @@ def _js_graph(packages):
     names = {data["name"]: d for d,data in packages.items() if data.get("name")}
     return {d: {names[n] for key in ("dependencies", "devDependencies", "optionalDependencies")
         for n in data.get(key, {}) if n in names} for d,data in packages.items()}
-
-def _check_wasm_toolchain():
-    "Require rustup's compiler proxies and the `wasm32-unknown-unknown` target."
-    if not (rustup := shutil.which("rustup")):
-        raise SystemExit("Rust-backed WebAssembly builds require rustup. Run ws-setup to install it.")
-    for tool, path in _unmanaged(rustup, _RUST_SHIMS):
-        raise SystemExit(f"""Rust-backed WebAssembly builds require rustup-managed Rust, but {tool} resolves to {path or 'nothing'}. Put rustup's bin directory first on PATH after Homebrew or other toolchain setup in your shell profile (normally: export PATH="$HOME/.cargo/bin:$PATH"; use $CARGO_HOME/bin when customized). Homebrew Rust can remain installed. Open a new shell and rerun ws-sync.""")
-    if not _wasm_installed(rustup):
-        raise SystemExit("WebAssembly builds require the wasm32-unknown-unknown Rust target. Run ws-setup to install it.")
-
-def _check_vp():
-    "Require Vite+ (`vp`) and its managed `node` and `pnpm` shims on PATH."
-    if not (vp := shutil.which("vp")): raise SystemExit("JavaScript workspaces require Vite+ (vp). Run ws-setup to install it.")
-    for tool, path in _unmanaged(vp, _VP_SHIMS):
-        raise SystemExit(f"JavaScript workspaces require Vite+-managed {tool}, but {tool} resolves to {path or 'nothing'}. Run ws-setup to enable Vite+ managed shims, and put Vite+'s bin directory first on PATH (normally via `~/.config/vite-plus/env`), then open a new shell and rerun ws-sync.")
 
 def _vp_toolchain() -> dict[str, str]:
     "Versions of `vite-plus`, `vite-plus-core`, and `vitest` from the global `vp` CLI."
@@ -1080,23 +1063,21 @@ def _sync_projects(ws, workers, upgrade, build_workers):
     cargo = _CargoConfig(ws)
     _report_changes("Cargo patches", *cargo.sync())
 
-    if wasm: _check_wasm_toolchain()
-    if js: _check_vp()
     if js or members.js_config.configured:
         _report_changes("JS workspace packages", *members.js_config.sync(js, _vp_toolchain() if js else {}))
 
-    py_stamp = _upgrade_stamp(root, "fastws-upgraded", 1, upgrade)
-    cargo_stamp = _upgrade_stamp(root, "fastws-cargo-upgraded", 7, upgrade)
-    if cargo_stamp and ws._crate_dirs:
+    if ws._crate_dirs and (stamp := _upgrade_stamp(root, "fastws-cargo-upgraded", 7, upgrade)):
         _rustup_update(root)
         _cargo_update(ws._crate_dirs, workers)
+        stamp.touch()
     venv = Venv.active(root, required=bool(projects))
-    if projects: venv.install(root, projects, upgrade=bool(py_stamp))
+    if projects:
+        stamp = _upgrade_stamp(root, "fastws-upgraded", 1, upgrade)
+        venv.install(root, projects, upgrade=bool(stamp))
+        if stamp: stamp.touch()
     if venv: venv.write_pytest_pth()
     post_js, pre_js = partition(_native_projects(projects), lambda p: p.bin_only and (p.root/'package.json').is_file())
     _build_native_and_wasm(pre_js, wasm, build_workers, env_fn=_sync_cargo_env)
-    if py_stamp: py_stamp.touch()
-    if cargo_stamp: cargo_stamp.touch()
     if js:
         _run_quiet(["vp", "install"], root)
         _build_js(root, build_workers)
@@ -1121,7 +1102,7 @@ async def ws_sync(
         merged = await _pull_changed(dirs, workers=workers)
         path = os.environ.get('PATH')
         try:
-            if setup: _setup_tools(ws, os.environ)
+            _workspace_tools(ws, os.environ if setup else None)
             _sync_projects(ws, workers, upgrade, build_workers)
         finally:
             if setup:
@@ -1176,15 +1157,6 @@ def _resolve_repo_dir(root: Path, repo: str) -> Path:
     if (rd := d.resolve()) == root or rd.parent != root: raise SystemExit(f"Refusing to remove {d}: not directly inside {root}")
     return d
 
-def _repo_safety_issues(d: Path) -> list[str]:
-    if not (d/".git").exists(): return [f"{d.name} is not a git repository"]
-    g = Git(d, raise_exc=True)
-    issues = []
-    if g.remote("get-url", "origin", mute_errors=True, raise_exc=False) is None: issues.append(f"{d.name} has no 'origin' remote")
-    if g.status("--porcelain"): issues.append(f"{d.name} has uncommitted changes")
-    if g.log("--branches", "--not", "--remotes", format="%h"): issues.append(f"{d.name} has unpushed commits")
-    return issues
-
 def _removals(ws, names):
     "Validate the entire batch before changing either repository list."
     targets = {}
@@ -1195,9 +1167,7 @@ def _removals(ws, names):
         repo, location = matches[0]
         d = _resolve_repo_dir(ws.root, repo)
         if location.resolve() != d: raise SystemExit(f'Refusing to remove {repo}: custom checkout location {location}; manage it explicitly')
-        if d in targets: continue
-        if d.exists() and (issues := _repo_safety_issues(d)):
-            raise SystemExit("Refusing to remove:\n" + "\n".join(f"  - {i}" for i in issues))
+        if d.exists() and not (d/".git").exists(): raise SystemExit(f"{d.name} is not a git repository")
         targets[d] = repo
     return targets
 
@@ -1217,7 +1187,7 @@ def ws_remove(
     for path in ws.files: _remove_from_repos_file(path, keys)
     for d in targets:
         if d.exists():
-            try: ans = input(f"Remove directory {d}? [y/N] ")
+            try: ans = input(f"Delete {d}, including any unpublished work? [y/N] ")
             except EOFError: ans = ""
             if ans.strip().lower() in ("y", "yes"): shutil.rmtree(d)
     if pkg_names: venv.uninstall(pkg_names)

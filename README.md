@@ -134,7 +134,7 @@ With `repo` and `dest`, `ws-setup` clones the workspace repo, creates its `.venv
 
 The new environment's activation script clears inherited constraints and prior venv `PATH` entries. Setup uses the new environment even if another workspace or uv tool environment is active. It doesn't change your shell startup files or harness settings.
 
-With no `repo`, `ws-setup` inspects the existing workspace and completes any missing steps idempotently: installing `rustup` and `wasm32-unknown-unknown` when Rust/WebAssembly packages are present, installing and configuring local-disk `sccache`, and installing Vite+ (`vp`) and enabling its managed `node`/`pnpm` shims when JavaScript packages are present.
+With no `repo`, `ws-setup` inspects the existing workspace and completes any missing steps idempotently: installing `rustup` and `wasm32-unknown-unknown` when Rust/WebAssembly packages are present, installing and configuring local-disk `sccache`, and installing Vite+ (`vp`) and enabling its managed `node`/`pnpm` shims when JavaScript packages are present. Setup fails if the required shims still resolve to another toolchain.
 
 Both `ws-setup` and `ws-sync` maintain `.cargo/sccache.toml` with the workspace root under `basedirs` and a 10 GiB `[cache.disk]` cache (referenced via `SCCACHE_CONF` in `.cargo/sccache`), preserving existing `basedirs`, custom `[cache.disk]` settings, and unrelated sections.
 
@@ -150,7 +150,7 @@ ws-clone --workers 8
 
 ### `ws-pull`
 
-Pull updates in parallel. A batched GraphQL request checks which GitHub origins have changed and skips unchanged repos. For repos off their default branch, the same request checks whether the branch's pull request has merged and prints a warning after pulling. Repos that cannot be checked use a normal pull, including those without `GITHUB_TOKEN`, with a detached HEAD, or with a non-GitHub remote:
+Pull updates in parallel. A batched GraphQL request compares each checkout’s `HEAD` with the branch tip on GitHub. `ws-pull` skips matching repos. For repos off their default branch, the same request checks whether the branch's pull request has merged and prints a warning after pulling. Repos that cannot be checked use a normal pull, including those without `GITHUB_TOKEN`, with a detached HEAD, or with a non-GitHub remote:
 
 ```bash
 ws-pull
@@ -167,7 +167,7 @@ ws-index --workspace ~/aai-ws
 
 The index covers checkouts in `repos.txt` and `repos-local.txt`, including external paths. Each workspace has one index under `$XDG_CACHE_HOME/codefacts` (default `~/.cache/codefacts`). Using `--repos-file` replaces the selection for that workspace.
 
-The index includes production Python, Rust, JavaScript, TypeScript and TSX files. For fastship projects, run `ship-export` before `ws-index` so definitions point to the current Python files. Use `cfact defs L.first` from inside the workspace to print the matching file locations, or add `--json` for editor integration.
+The index includes production Python, Rust, JavaScript, TypeScript and TSX files. For fastship projects, run `ship-export` before `ws-index` so definitions point to the current Python files. Use `cfact-defs L.first` from inside the workspace to print the matching file locations, or add `--json` for editor integration.
 
 In Python, `ws_index()` opens the cached snapshot without scanning files. Matches are candidates by name, not proof that a call resolves to a particular definition.
 
@@ -313,7 +313,7 @@ Syncing proceeds in this order:
 
 1. Pull the workspace repo if it has an upstream, using its normal Git pull configuration. A failed pull stops the sync. fastws does not stash or discard local changes.
 2. Read the updated shared and local lists and clone missing repos. Clone failures stop the sync before installation.
-3. Pull project updates, using the same changed-origin check as `ws-pull`.
+3. Pull project updates, using the same branch check as `ws-pull`.
 4. With `--setup`, install missing toolchains and `sccache` for the updated projects. Without this flag, sync checks prerequisites without installing them.
 5. Update workspace metadata and install the projects.
 6. Refresh the [code index](#ws-index) if `codefacts` is installed.
@@ -335,9 +335,9 @@ Sync configures Cargo's `rustc-wrapper` in `.cargo/config.toml` for local-disk `
 
 For an isolated build workspace, `fastws.core.cargo_setup(root)` regenerates these Cargo patches and the same compiler wrapper without pulling, syncing Python or building.
 
-Fastws discovers JavaScript packages directly under the workspace root, explicitly registered external repo roots, paths or globs retained in `pnpm-workspace.yaml`, explicit nested paths declared under `[tool.fastws].js-packages` in a repo's `pyproject.toml`, and generated WebAssembly package directories declared under `[tool.fastws].wasm-package = { name = "...", path = "wasm/pkg" }` (when a repo root's own `package.json` already declares that same package name for live source exports, fastws links the repo root in `pnpm-workspace.yaml` and still builds and packs the `wasm-package` directory in `ws-build`). It also reads each package's own `workspaces` list for declared nested packages. The install, build and distribution graph use these same members; fastws does not scan arbitrary nested package files. Lockfiles do not affect discovery. `fastws.toml` `exclude` matches paths relative to the workspace root. Fastws skips `node_modules` and directories whose names start with `.` or `_`.
+Fastws discovers JavaScript packages directly under the workspace root, explicitly registered external repo roots, paths or globs in `pnpm-workspace.shared.yaml` (or external paths and globs in `pnpm-workspace.yaml` when the shared file omits `packages`), explicit nested paths declared under `[tool.fastws].js-packages` in a repo's `pyproject.toml`, and generated WebAssembly package directories declared under `[tool.fastws].wasm-package = { name = "...", path = "wasm/pkg" }` (when a repo root's own `package.json` already declares that same package name for live source exports, fastws links the repo root in `pnpm-workspace.yaml` and still builds and packs the `wasm-package` directory in `ws-build`). It also reads each package's own `workspaces` list for declared nested packages. The install, build and distribution graph use these same members; fastws does not scan arbitrary nested package files. Lockfiles do not affect discovery. `fastws.toml` `exclude` matches paths relative to the workspace root. Fastws skips `node_modules` and directories whose names start with `.` or `_`.
 
-Each sync updates `packages` in the root `pnpm-workspace.yaml` (creating it with `linkWorkspacePackages: deep`, `preferWorkspacePackages: true`, and `minimumReleaseAge: 1440` by default) and maintains `private: true` in the root `package.json`. It preserves external paths, globs, and unrelated settings, and reports added and removed packages.
+Local paths in the generated file are outputs, not declarations. Declare nested packages in the shared file or in the project. Each sync updates `packages` in the root `pnpm-workspace.yaml` (creating it with `linkWorkspacePackages: deep`, `preferWorkspacePackages: true`, and `minimumReleaseAge: 1440` by default) and maintains `private: true` in the root `package.json`. It preserves external paths, globs, and unrelated settings, and reports added and removed packages.
 
 When JavaScript workspace members are present, `ws-sync` reads `vp toolchain --json -g`, writes `devDependencies["vite-plus"]` to `package.json`, sets matching `vite@*` and `vitest@*` entries under `overrides` in `pnpm-workspace.yaml`, and adds those toolchain packages to `minimumReleaseAgeExclude` when `minimumReleaseAge` is enabled. Optional tracked `pnpm-workspace.shared.yaml` and `package.json.shared` files are merged on top on every sync. Object-valued fields merge one level deep, shared values win conflicts, and arrays replace rather than concatenate. Unrelated local settings remain; removing a shared key does not delete its local value. Use these files to declare `packageManager`, `devEngines.runtime`, shared policies such as `allowBuilds`, or explicit Vite+ overrides.
 
@@ -395,9 +395,9 @@ ws-add ~/private  # stays where it is, recorded in repos-local.txt with its loca
 
 Remove one or more listed repos from every list they appear in (`repos.txt`, `repos-local.txt`, or both). Committing and sharing a change to `repos.txt` changes the team's baseline. The command refuses unlisted repos and external or custom checkout locations.
 
-Before changing either list, `ws-remove` checks that every existing checkout is clean, has an `origin` remote and has no unpushed commits. It processes repeated targets once. You can remove an entry even if its checkout is missing.
+Before changing either list, `ws-remove` checks that every existing checkout contains a `.git` file or directory. It processes repeated targets once. You can remove an entry even if its checkout is missing.
 
-The confirmation prompt controls only directory deletion. Even if you keep the directory, `ws-remove` removes the list entries and uninstalls the active environment's editable package if it points to that checkout. Other installs and transitive dependencies stay intact.
+Confirming deletion removes the checkout, including any uncommitted or unpushed work. Even if you keep the directory, `ws-remove` removes the list entries and uninstalls the active environment's editable package if it points to that checkout. Other installs and transitive dependencies stay intact.
 
 ```bash
 ws-remove owner/project

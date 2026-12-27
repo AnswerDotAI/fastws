@@ -37,8 +37,9 @@ wasm-package = { name = "@example/unused-wasm", path = "wasm/pkg" }''')
     (root/'repos-local.txt').write_text(f'owner/external {external}')
     frontend = app/'frontend'
     frontend.mkdir()
-    (frontend/'package.json').write_text('{"name":"app-fe", "dependencies":{"@example/assets":"^1", "used-wasm-js":">=0.1.0", "root-wasm-js":">=0.1.0"}}')
-    assets = root/'tools'/'assets'
+    deps = {"@example/assets":"^1", "used-wasm-js":">=0.1.0", "root-wasm-js":">=0.1.0"}
+    (frontend/'package.json').write_json(dict(name='app-fe', workspaces=['tools'], dependencies=deps))
+    assets = frontend/'tools'/'assets'
     assets.mkdir(parents=True)
     (assets.parent/'package.json').write_text('{"private":true,"workspaces":["assets"]}')
     (assets/'package.json').write_text('{"name":"@example/assets","version":"1.0.0"}')
@@ -54,6 +55,12 @@ wasm-package = { name = "@example/unused-wasm", path = "wasm/pkg" }''')
     assert set(core._build_selection(ws, '@example/unused-wasm')[1]) == {(unused_wasm/'wasm/pkg').resolve()}
     assert set(core._build_selection(ws, '@example/assets')[1]) == {assets}
     with pytest.raises(SystemExit, match='No workspace project'): core._build_selection(ws, 'missing')
+
+    (root/'pnpm-workspace.yaml').write_text('packages: [app/frontend]')
+    (app/'pyproject.toml').write_text('[project]\nname = "app"\n')
+    assert frontend not in core.Workspace(root).members.js
+    (root/'pnpm-workspace.shared.yaml').write_text('packages: [app/frontend]')
+    assert frontend in core.Workspace(root).members.js
 
 
 def _write_cached_vp_shared(root):

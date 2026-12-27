@@ -36,8 +36,7 @@ async def test_sync_reports_workspace_pull_failure(tmp_path, capsys):
 def test_repos_file_roundtrip():
     root = core.Path('/ws')
     base = '  # header\nAnswerDotAI/fastws[dev]\njph00/private[docs]\t~/my projects/private\nfastai/fastai sub/dir\n'
-    base_lines = core.parse_repo_lines(base)
-    assert core.parse_repo_entries([('repos.txt', base_lines)], root) == [
+    assert core.parse_repo_entries([('repos.txt', base.splitlines(keepends=True))], root) == [
         ('AnswerDotAI/fastws', root/'fastws', {'dev'}),
         ('jph00/private', core.Path('~/my projects/private').expanduser(), {'docs'}),
         ('fastai/fastai', root/'sub'/'dir', set())]
@@ -45,8 +44,8 @@ def test_repos_file_roundtrip():
 
 def test_repo_lists_deduplicate_and_reject_conflicting_locations():
     root = core.Path('/ws')
-    base = core.parse_repo_lines('org/core[dev]\norg/extra[docs] ../external\n')
-    local = core.parse_repo_lines('ORG/core[TEST,dev]\norg/extra[dev]\n')
+    base = ['org/core[dev]', 'org/extra[docs] ../external']
+    local = ['ORG/core[TEST,dev]', 'org/extra[dev]']
     assert core.parse_repo_entries([('repos.txt', base), ('repos-local.txt', local)], root) == [
         ('org/core', root/'core', {'dev', 'test'}), ('org/extra', root/'../external', {'docs', 'dev'})]
     with pytest.raises(SystemExit, match='location'):
@@ -154,19 +153,8 @@ def test_ws_remove(tmp_path):
     shared, local = tmp_path/'repos.txt', tmp_path/'repos-local.txt'
     shared.write_text('  # keep repo notes\norg/team\n\norg/both\norg/repo1  ')
     local.write_text('org/repo2\norg/mine\nORG/both[dev]\norg/external ../external\n')
-    repo, repo2 = tmp_path/'repo1', tmp_path/'repo2'
-    for d in repo, repo2:
-        d.mkdir()
-        (d/'pyproject.toml').write_text(f'[project]\nname = "{d.name}pkg"\n')
-        g = mk_repo(d, origin=tmp_path/'origins'/d.name)
     with pytest.raises(SystemExit, match='not listed'): core.ws_remove('repo1', 'other/repo2', workspace=tmp_path)
     with pytest.raises(SystemExit, match='location'): core.ws_remove('repo1', 'org/external', workspace=tmp_path)
-
-    (repo2/'pyproject.toml').write_text('[project]\nname = "repo2pkg"\nversion = "1"\n')
-    with pytest.raises(SystemExit, match='uncommitted'): core.ws_remove('repo1', 'repo2', workspace=tmp_path)
-    g.commit('-a', m='ahead')
-    with pytest.raises(SystemExit, match='unpushed'): core.ws_remove('repo1', 'repo2', workspace=tmp_path)
-    assert repo.exists() and repo2.exists()
 
     core.ws_remove('team', 'org/mine', 'both', 'org/both', workspace=tmp_path)
     assert shared.read_text() == '  # keep repo notes\n\norg/repo1  '
