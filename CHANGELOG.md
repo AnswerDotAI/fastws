@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.0.57
+
+### Breaking Changes
+
+- Compare checkouts with GitHub directly and simplify workspace membership ([#89](https://github.com/AnswerDotAI/fastws/pull/89)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.56
 
 ### New Features
