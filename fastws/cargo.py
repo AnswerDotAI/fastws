@@ -11,10 +11,16 @@ Cargo command failures raise `subprocess.CalledProcessError` with Cargo's standa
 # - order: 1
 # - title: Cargo builds and artifact installation
 
-__all__ = ["Project", "cargo", "members", "sources", "replace", "ConfigError"]
+__all__ = ["Project", "CargoConfig", "build_projects", "project_dirs", "cargo", "members", "sources", "replace", "ConfigError"]
 
-import json, os, re, shutil, subprocess, sys, sysconfig
-from fastcore.xtras import Path, loads_jsonl
+import json, os, re, shlex, shutil, subprocess, sys, sysconfig, tomllib
+from concurrent.futures import ThreadPoolExecutor
+from functools import cached_property
+from fastcore.basics import partition
+from fastcore.meta import delegates
+from fastcore.xdg import xdg_cache_home
+from fastcore.xtras import Path, dumps_toml, loads_jsonl, write_if_changed
+from fastgit import Git
 from .venv import Venv
 
 def _install_env():
@@ -99,15 +105,15 @@ class Project:
         *,
         library=True, # Build the library target?
         binaries=False, # Build the binary targets?
-        profile=None, # Cargo profile; None: `tool.maturin.profile`, or Cargo's default
-        target=None, # Target triple; None: `CARGO_BUILD_TARGET` or the host
-        features=None, # Features to enable, as a list or a string; None: `tool.maturin.features`
-        all_features=False, # Enable every feature? `tool.maturin`'s `all-features` also turns this on
-        no_default_features=False, # Leave out the default features? `tool.maturin`'s `no-default-features` also turns this on
+        profile:str=None, # Cargo profile; None: `tool.maturin.profile`, or Cargo's default
+        target:str=None, # Target triple; None: `CARGO_BUILD_TARGET` or the host
+        features=None, # Features to enable, as a list or a comma/space-separated string; None: `tool.maturin.features`
+        all_features:bool=False, # Enable every feature? `tool.maturin`'s `all-features` also turns this on
+        no_default_features:bool=False, # Leave out the default features? `tool.maturin`'s `no-default-features` also turns this on
         for_maturin=False, # Use the macOS linker flags that maturin's own wheel build uses?
         env=None, # Extra environment variables for Cargo
-        zig=False, # Build via `cargo zigbuild` for Linux glibc targeting?
-        manylinux=None, # Target glibc version for `zig`, e.g. `'2_31'` or `'manylinux_2_31'`
+        zig:bool=False, # Build via `cargo zigbuild` for Linux glibc targeting?
+        manylinux:str=None, # Target glibc version for `zig`, e.g. `'2_31'` or `'manylinux_2_31'`
     )->list[dict]: # Cargo `compiler-artifact` JSON records for workspace members
         "Build with Cargo and return the compiler artifacts of the workspace's packages."
         cfg = self.maturin
@@ -136,21 +142,12 @@ class Project:
         workspace = members(self.root)
         return [m for m in messages if m.get('reason') == 'compiler-artifact' and Path(m['manifest_path']) in workspace]
 
-    def stage_binaries(
-        self,
-        profile:str=None, # Cargo profile; None uses `tool.maturin.profile` or Cargo's default
-        target:str=None, # Cargo target triple; None uses `CARGO_BUILD_TARGET` or the host
-        features=None, # Features to enable, as a list or comma/space-separated string
-        all_features:bool=False, # Enable all Cargo features?
-        no_default_features:bool=False, # Disable default Cargo features?
-        zig:bool=False, # Build via `cargo zigbuild` for Linux glibc targeting?
-        manylinux:str=None, # Target glibc version for `zig`, e.g. `'2_31'` or `'manylinux_2_31'`
-    )->list[Path]: # Paths of the staged executables inside `<root>/<tool.maturin.data>/scripts/`
+    @delegates(build, but='library,binaries,for_maturin,env')
+    def stage_binaries(self, **kwargs)->list[Path]: # Paths of the staged executables inside `<root>/<tool.maturin.data>/scripts/`
         "Stage Python-free Cargo binaries for a maturin wheel build."
         if self.data is None: raise ConfigError(r'staging native binaries requires tool.maturin.data')
         dest = self.data/'scripts'
-        artifacts = self.build(library=False, binaries=True, profile=profile, target=target, features=features,
-            all_features=all_features, no_default_features=no_default_features, for_maturin=True, zig=zig, manylinux=manylinux)
+        artifacts = self.build(library=False, binaries=True, for_maturin=True, **kwargs)
         if dest.exists(): shutil.rmtree(dest)
         return _install_binaries(artifacts, dest)
 
@@ -171,15 +168,7 @@ def cargo(
 def _cargo_command(*args, env, root):
     "One Cargo and optional shared target path for every fastws Cargo call."
     from .core import Workspace
-    environment = os.environ | (env or {})
-    workspace = Workspace(start=root)
-    cfg = workspace.config
-    configured = cfg.get('cargo')
-    executable = str(workspace.root/Path(configured).expanduser()) if configured else 'cargo'
-    if 'cargo-target-dir' in cfg: environment.setdefault('CARGO_TARGET_DIR', str(workspace.root/Path(cfg['cargo-target-dir']).expanduser()))
-    environment['CARGO'] = executable
-    return [executable, *args], environment
-
+    return Workspace(start=root).cargo.command(*args, env=env)
 
 def members(
     root:str|Path, # Project or workspace directory (expands `~`)
@@ -252,3 +241,206 @@ def replace(
 
 class ConfigError(ValueError):
     "A project's `pyproject.toml` lacks a setting that a command needs."
+
+
+"""## Workspace builds"""
+def _sync_cargo_env(repo: Path) -> dict[str, str] | None:
+    "Disable Cargo incremental compilation for clean repos during sync so sccache can cache workspace crates."
+    if "CARGO_INCREMENTAL" in os.environ: return None
+    g = Git(repo)
+    return {"CARGO_INCREMENTAL": "0"} if g.exists and g.status("--porcelain") == "" else None
+
+def _build_wasm(repo: Path, env: dict|None):
+    "Run `cargo wasm` in `repo` through the workspace's configured Cargo, isolated under `<target>/wasm`."
+    cmd, cmd_env = _cargo_command("wasm", env=env, root=repo)
+    base = cmd_env.get("CARGO_TARGET_DIR")
+    target = (repo.resolve() / Path(base).expanduser() if base else repo.resolve() / "target") / "wasm"
+    cmd_env["CARGO_TARGET_DIR"] = str(target)
+    subprocess.run(cmd, cwd=repo, env=cmd_env, check=True)
+
+def build_projects(native: list[Project], wasm_pkgs, workers: int, *, sync=False):
+    "Build native and WASM projects in parallel, deferring WASM packages that need generated assets."
+    if not native and not wasm_pkgs: return
+    envs = {p: _sync_cargo_env(p.root) for p in {*wasm_pkgs, *native}} if sync else {}
+    deferred, ready = partition(wasm_pkgs, lambda p: p in native and bool(p.generator))
+    def wasm(p): _build_wasm(p.root, env=envs.get(p))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        jobs = [ex.submit(wasm, p) for p in ready]
+        jobs.extend(ex.submit(p.develop, env=envs.get(p), post=False) for p in native)
+        for job in jobs: job.result()
+        for p in native: p.post_develop(env=envs.get(p))
+        list(ex.map(wasm, deferred))
+
+class CargoConfig:
+    def __init__(self, ws):
+        self.ws, self.root = ws, ws.root
+        self.dir = self.root/".cargo"
+        self.script, self.conf = self.dir/"sccache", self.dir/"sccache.toml"
+        self.config = self.dir/"config.toml"
+
+    @cached_property
+    def doc(self): return self.config.read_toml() if self.config.exists() else {}
+
+    @cached_property
+    def dirs(self) -> list[Path]:
+        "Cargo roots, independent of Python project membership."
+        return [d for d in project_dirs(self.root, "Cargo.toml") if not d.name.startswith((".", "_"))]
+
+    def command(self, *args, env=None):
+        environment = os.environ | (env or {})
+        cfg = self.ws.config
+        configured = cfg.get('cargo')
+        executable = str(self.root/Path(configured).expanduser()) if configured else 'cargo'
+        if 'cargo-target-dir' in cfg: environment.setdefault('CARGO_TARGET_DIR', str(self.root/Path(cfg['cargo-target-dir']).expanduser()))
+        environment['CARGO'] = executable
+        return [executable, *args], environment
+
+    @property
+    def _wrapper(self): return self.doc.get("build", {}).get("rustc-wrapper")
+
+    def sync_wrapper(self, env=None):
+        old = self._wrapper
+        changed = self._set_wrapper(env)
+        if old != self._wrapper: self._save()
+        return changed
+
+    def _save(self): write_if_changed(self.config, dumps_toml(self.doc))
+
+    def sync(self, root_dir=False):
+        self._set_wrapper(None)
+        if root_dir or 'root-dir' in self.doc.get('unstable', {}): self.doc.setdefault('unstable', {})['root-dir'] = str(self.root)
+        self.doc.setdefault('term', {}).setdefault('quiet', True)
+        changes = self._patches()
+        self._save()
+        return changes
+
+    def _local(self, spec):
+        return isinstance(spec, dict) and (p := spec.get("path")) and (self.dir/Path(p).expanduser()).resolve().is_relative_to(self.root)
+
+    def _desired_patches(self):
+        "Patch crates.io dependencies in roots and nested members unless they specify a path, Git source, alternate registry or workspace inheritance. Only root manifests supply Git patches."
+        roots = _read_manifests(self.dirs)
+        members = (m for d,data in roots.items() for m in project_dirs(d, "Cargo.toml", data.get("workspace", {}).get("members", [])) if m not in roots)
+        manifests = roots | _read_manifests(members)
+        crates = {pkg["name"]:d for d,data in manifests.items() if "name" in (pkg := data.get("package", {}))}
+        for d,data in manifests.items():
+            for section in (data, *data.get("target", {}).values()):
+                for k in ("dependencies", "build-dependencies"): yield from _cargo_patches(section.get(k, {}), crates, git=d in roots)
+                yield from _cargo_patches(section.get("dev-dependencies", {}), crates)
+            yield from _cargo_patches(data.get("workspace", {}).get("dependencies", {}), crates)
+
+    def _patches(self):
+        "Keep patches outside the workspace, even if a local crate has the same name."
+        old = {u:e for u,e in self.doc.get("patch", {}).items() if isinstance(e, dict)}
+        tables = {}
+        for url, entries in old.items():
+            if foreign := {n:s for n,s in entries.items() if not self._local(s)}: tables[url] = foreign
+        for url, name, path in self._desired_patches():
+            tables.setdefault(url, {}).setdefault(name, {"path": str(path)})
+        tables = {u:dict(sorted(e.items())) for u,e in tables.items()}
+        if tables: self.doc["patch"] = tables
+        else: self.doc.pop("patch", None)
+        before = {n for entries in old.values() for n in entries}
+        after = {n for entries in tables.values() for n in entries}
+        return sorted(after-before), sorted(before-after)
+
+    def _sync_cache(self, sccache, env):
+        original = self.conf.read_text() if self.conf.exists() else ""
+        new = _render_sccache_config(self.root, original)
+        if original == new: return False
+        self.conf.write_text(new)
+        subprocess.run([sccache, "--stop-server"], env=(os.environ if env is None else env) | {"SCCACHE_CONF": str(self.conf)},
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if self.script.exists(): self.script.touch()  # invalidate Cargo's cached .rustc_info.json
+        return True
+
+    def _set_wrapper(self, env):
+        "Configure Cargo's rustc-wrapper without touching patches."
+        current = self._wrapper
+        legacy = self.dir/"rustc-wrapper", self.dir/"rustc-lock"
+        if current and current not in map(str, legacy) and Path(current).name.lower() not in ("sccache", "sccache.exe"): return False
+        for p in legacy: p.unlink(missing_ok=True)
+        path_env = (env or os.environ).get("PATH")
+        if not (sccache := shutil.which("sccache", path=path_env)):
+            print("⚠️  sccache not found; Rust builds won't use compiler caching. Run ws-setup to install it.")
+            if current: del self.doc["build"]["rustc-wrapper"]
+            return False
+        self.dir.mkdir(parents=True, exist_ok=True)
+        changed = self._sync_cache(sccache, env)
+        if os.name == "nt":
+            self.script.unlink(missing_ok=True)
+            wrapper = sccache
+        else:
+            lines = ["#!/bin/sh", f"export SCCACHE_CONF={shlex.quote(str(self.conf))}"]
+            cmd = f'{shlex.quote(sccache)} "$@"'
+            if self.ws.config.get("timing-lock") and shutil.which("flock", path=path_env):
+                lines.append("flock -s /tmp/aai-ws-timing.gate true")
+                cmd = f"flock -s /tmp/aai-ws-timing.lock {cmd}"
+            lines.append(f"exec {cmd}")
+            if write_if_changed(self.script, "\n".join(lines) + "\n"):
+                self.script.chmod(0o755)
+                changed = True
+            wrapper = str(self.script)
+        if current == wrapper: return changed
+        self.doc.setdefault("build", {})["rustc-wrapper"] = wrapper
+        return True
+
+    def update(self, workers: int):
+        "Float each member crate's Cargo.lock to latest matching versions, in parallel; prints what moved."
+        _rustup_update(self.root)
+        cmd, env = self.command("update")
+        def upd(d):
+            res = subprocess.run(cmd, env=env, cwd=d, capture_output=True, text=True)
+            return d.name, res.returncode, (res.stdout or "") + (res.stderr or "")
+
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for name, code, out in ex.map(upd, self.dirs):
+                if code: print(f"⚠️  {name}: cargo update failed\n{out}")
+                elif lines := [l for l in out.splitlines() if l.lstrip().startswith(("Updating ", "Adding ", "Removing ")) and "crates.io index" not in l]:
+                    print(f"{name}:\n" + "\n".join(lines))
+
+def _rustup_update(root: Path):
+    "Update the stable Rust toolchain when rustup is installed, and no root toolchain pin exists."
+    if not (rustup := shutil.which("rustup")): return
+    if any((root/f).exists() for f in ("rust-toolchain.toml", "rust-toolchain")): return
+    res = subprocess.run([rustup, "update", "stable"], capture_output=True, text=True)
+    if res.returncode: print(f"⚠️  rustup update stable failed\n{((res.stdout or '') + (res.stderr or '')).strip()}")
+    elif out := (res.stdout or "").strip(): print(out)
+
+def _read_manifests(dirs):
+    manifests = {}
+    for d in dirs:
+        try: manifests[d] = (d/"Cargo.toml").read_toml()
+        except tomllib.TOMLDecodeError: continue
+    return manifests
+
+def _cargo_patches(deps, crates, *, git=False):
+    "Yield (source, name, path) for dependencies redirected to workspace checkouts."
+    for name, spec in deps.items():
+        source = "crates-io"
+        if isinstance(spec, dict):
+            name = spec.get("package", name)
+            if git and (url := spec.get("git")): source = url
+            elif {"path", "git", "registry", "workspace"} & spec.keys(): continue
+        elif not isinstance(spec, str): continue
+        if name in crates: yield source, name, crates[name]
+
+def _sccache_disk_dir() -> Path: return Path(d).expanduser() if (d := os.environ.get("SCCACHE_DIR")) else xdg_cache_home()/"sccache"
+
+def _render_sccache_config(root: Path, content: str) -> str:
+    "Return local-disk sccache TOML config with `root` in `basedirs` and `[cache.disk]`, removing legacy R2 sections."
+    doc = tomllib.loads(content) if content else {}
+    basedirs = doc.setdefault("basedirs", [])
+    ws_str = str(root.resolve())
+    if ws_str not in basedirs: basedirs.append(ws_str)
+    cache = doc.setdefault("cache", {})
+    cache.pop("multilevel", None)
+    cache.pop("s3", None)
+    if "disk" not in cache: cache["disk"] = dict(dir=str(_sccache_disk_dir()), size=10737418240)
+    return dumps_toml(doc)
+
+def project_dirs(root: Path, manifest="", members=("*",)) -> list[Path]:
+    "Expand member patterns into unique directories, optionally requiring a manifest."
+    dirs = dict.fromkeys(d for pat in members for d in sorted(root.glob(pat)))
+    return [d for d in dirs if d.is_dir() and (not manifest or (d/manifest).is_file())]
+
