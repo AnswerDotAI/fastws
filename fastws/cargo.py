@@ -247,8 +247,7 @@ class ConfigError(ValueError):
 def _sync_cargo_env(repo: Path) -> dict[str, str] | None:
     "Disable Cargo incremental compilation for clean repos during sync so sccache can cache workspace crates."
     if "CARGO_INCREMENTAL" in os.environ: return None
-    g = Git(repo)
-    return {"CARGO_INCREMENTAL": "0"} if g.exists and g.status("--porcelain") == "" else None
+    if Git(repo).status("--porcelain", mute_errors=True) == "": return {"CARGO_INCREMENTAL": "0"}
 
 def _build_wasm(repo: Path, env: dict|None):
     "Run `cargo wasm` in `repo` through the workspace's configured Cargo, isolated under `<target>/wasm`."
@@ -390,13 +389,12 @@ class CargoConfig:
         _rustup_update(self.root)
         cmd, env = self.command("update")
         def upd(d):
-            res = subprocess.run(cmd, env=env, cwd=d, capture_output=True, text=True)
-            return d.name, res.returncode, (res.stdout or "") + (res.stderr or "")
+            return d.name, subprocess.run(cmd, env=env, cwd=d, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            for name, code, out in ex.map(upd, self.dirs):
-                if code: print(f"⚠️  {name}: cargo update failed\n{out}")
-                elif lines := [l for l in out.splitlines() if l.lstrip().startswith(("Updating ", "Adding ", "Removing ")) and "crates.io index" not in l]:
+            for name,res in ex.map(upd, self.dirs):
+                if res.returncode: print(f"⚠️  {name}: cargo update failed\n{res.stdout}")
+                elif lines := [l for l in res.stdout.splitlines() if l.lstrip().startswith(("Updating ", "Adding ", "Removing ")) and "crates.io index" not in l]:
                     print(f"{name}:\n" + "\n".join(lines))
 
 def _rustup_update(root: Path):

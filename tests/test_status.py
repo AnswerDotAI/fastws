@@ -22,10 +22,10 @@ async def test_ws_status_stat_summary_root_unborn_and_upstream(tmp_path, capsys)
 
     # big: tracked edit + rename + untracked text and binary
     gb = _git(ws / "big")
-    (ws / "big/a.py").write_text("a = 1\n")
+    (ws / "big/a.py").write_text("def a(n=1):\n    return n\n")
     (ws / "big/old.txt").write_text("stay\n")
     gb.add("."); gb.commit(m="init")
-    (ws / "big/a.py").write_text('"""Example"""\n# first\n# second\na = 2\nb = 3\nc = 4\n')
+    (ws / "big/a.py").write_text('"""Example"""\n# first\n# second\ndef a(n=2):\n    return n\nb = 3\nc = 4\n')
     (ws / "big/docs").mkdir(); gb.mv("old.txt", "docs/new.txt")
     (ws / "big/tests").mkdir(); (ws / "big/tests/t.py").write_text("u1\nu2\n")
     (ws / "big/raw.bin").write_bytes(b"\x00\x01\x02")
@@ -71,13 +71,13 @@ async def test_ws_status_stat_summary_root_unborn_and_upstream(tmp_path, capsys)
     rows = [core._review_row(r, 'Repo') for r in repos]
     assert [r['Repo'] for r in rows] == ['big', 'unborn', 'binonly', 'ws', 'feat']
     big,unborn,binary,root,ahead = rows
-    assert big['Test']==2 and big['Other']==3
+    assert big['Test']==2 and big['Other']==4
     assert big['??']==2 and root['??']==1
     assert unborn['Prod+']==3  # Compare the working tree with the empty tree, not the index.
     assert binary['Files']==1 and ahead['Status']=='unpushed'
     dirs = core._dir_rows(repos[0].files)
     assert [r['Dir'] for r in dirs] == ['.', 'tests/', 'docs/']
-    assert dirs[0]['Docs']==1 and dirs[0]['Comments']==2 and dirs[0]['Strings']==0
+    assert dirs[0]['Signatures']==1 and dirs[0]['Docs']==1 and dirs[0]['Comments']==2 and dirs[0]['Strings']==0
     assert dirs[1]['Files']==dirs[1]['??']==1
 
     await core.ws_status(workspace=str(ws), summary=True, dirs=True, stat=True, branches=True)
