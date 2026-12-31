@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.0.60
+
+### Bug Fixes
+
+- Migrate `_repo_news` to `op.pages()` for `ghapi 2.1.18` ([#92](https://github.com/AnswerDotAI/fastws/pull/92)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.59
 
 ### New Features
