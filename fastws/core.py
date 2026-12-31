@@ -617,10 +617,11 @@ def cargo_develop(
     command: str = 'develop', # Subcommand name supplied by Cargo
     path: str = '.', # Rust/Python project directory
     profile: str = None, # Cargo profile; default: tool.fastws.dev-profile, or release
+    features: str = None, # Cargo features; default: tool.fastws.dev-features
     local: bool = False, # Install extension in-tree without modifying the active venv
 ):
     r"Build and install a mixed Rust/Python project's extension and opted-in binaries."
-    with _cli_errors(): Project(path).develop(profile=profile, local=local)
+    with _cli_errors(): Project(path).develop(profile=profile, features=features, local=local)
 
 @call_parse(pos=['command'])
 @delegates(Project.stage_binaries)
