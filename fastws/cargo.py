@@ -56,6 +56,7 @@ class Project:
         self.py_src = self.root/self.maturin['python-source'] if 'python-source' in self.maturin else None
         self.data = self.root/data if (data := self.maturin.get('data')) else None
         self.dev_profile = self.fastws.get('dev-profile', 'release')
+        self.dev_features = self.fastws.get('dev-features')
         self.maturin_profile = self.maturin.get('profile')
         self.is_native = self.bin_only or self.py_src is not None
         self.native_binaries = self.fastws.get('native-binaries', False)
@@ -65,6 +66,7 @@ class Project:
         self,
         *,
         profile:str=None, # Cargo profile; None uses `tool.fastws.dev-profile`, else `'release'`
+        features=None, # Cargo features; None uses `tool.fastws.dev-features`
         env:dict=None, # Extra environment variables for Cargo and any post-develop generator
         local:bool=False, # Install the extension in-tree without modifying the installation prefix?
         post:bool=True, # Run any `post-develop-module` generator and copy wheel data?
@@ -72,7 +74,7 @@ class Project:
         "Build and atomically install a mixed Rust/Python project's extension and opted-in binaries."
         if not self.is_native: raise ConfigError(r'cargo develop requires tool.maturin.python-source')
         binaries = self.bin_only or self.native_binaries
-        artifacts = self.build(library=not self.bin_only, binaries=binaries, profile=profile or self.dev_profile, env=env)
+        artifacts = self.build(library=not self.bin_only, binaries=binaries, profile=profile or self.dev_profile, features=features or self.dev_features, env=env)
         if not self.bin_only:
             artifact, = [m for m in artifacts if 'cdylib' in m['target']['crate_types']]
             lib, = [Path(f) for f in artifact['filenames'] if Path(f).suffix in ('.dylib', '.so', '.dll')]
