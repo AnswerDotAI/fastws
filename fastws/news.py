@@ -16,7 +16,6 @@ from fastcore.script import call_parse
 from fastcore.xtras import atomic_save, repo_details
 from fastgit import Git
 from ghapi.core import EMPTY_TREE_SHA, GhApi
-from ghapi.page import paged
 
 from .core import Workspace
 
@@ -32,8 +31,7 @@ def _date(value):
     dt = datetime.fromisoformat(value)
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
-def _has_notes(body):
-    return any(line.strip(' #*') and '/compare/' not in line for line in body.splitlines())
+def _has_notes(body): return any(line.strip(' #*') and '/compare/' not in line for line in body.splitlines())
 
 async def _git_context(g, base, head):
     patch = await g.diff('--no-color', base, head)
@@ -89,7 +87,7 @@ async def _repo_news(job, api, end, commits, model, max_chars):
         await g.fetch('--quiet', 'origin', f'+refs/heads/{branch}:{ref}')
         info, evidence = await _commit_context(g, ref, since, end)
     else:
-        releases = [r async for page in paged(api.repos.list_releases, owner=owner, repo=name, per_page=100) for r in page]
+        releases = [r async for page in api.repos.list_releases.pages(owner=owner, repo=name, per_page=100) for r in page]
         info, evidence = await _release_context(g, releases, since, end)
     if not evidence: return ''
     summary = await _summarize(repo, evidence, model, max_chars)
