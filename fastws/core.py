@@ -239,6 +239,7 @@ def _pull_plan(branches):
 async def _changed_dirs(dirs: list[Path]) -> tuple[list[Path], list[tuple[Path, str, int, str]]]:
     "Dirs whose GitHub branch differs from HEAD or couldn't be checked, and merged-PR warnings."
     from ghapi.graphql import GhGql
+    gql = GhGql()
     async def info(d):
         try:
             g = Git(d, sync=False, raise_exc=True)
@@ -251,7 +252,7 @@ async def _changed_dirs(dirs: list[Path]) -> tuple[list[Path], list[tuple[Path, 
     known = [r for r in infos if r]
     unknown = [d for d, i in zip(dirs, infos) if not i]
     if not known: return dirs, []
-    remotes = await GhGql().branch_status((r.spec, r.branch, r.check_pr) for r in known)
+    remotes = await gql.branch_status((r.spec, r.branch, r.check_pr) for r in known)
     changed, merged = _pull_plan((r.path, r.branch, r.head, remote) for r, remote in zip(known, remotes))
     return changed + unknown, merged
 
@@ -400,7 +401,7 @@ def _review_order(row): return -row.edits.touched, -len(row.get('files', ())), r
 def _review_row(row, title, branches=False):
     e = row.edits
     cells = {title:row.label, 'Prod+':e.prod.added, 'Prod~':e.prod.changed, 'Prod-':e.prod.removed, 'Test':e.test.touched}
-    other = dict(Strings=e.strings.touched, Docs=e.docs.touched, Comments=e.comments.touched)
+    other = dict(Signatures=e.signatures.touched, Strings=e.strings.touched, Docs=e.docs.touched, Comments=e.comments.touched)
     if title=='Repo': cells['Other'] = sum(other.values())
     else: cells.update(other)
     if title!='File': cells.update({'Files':len(row.files), '??':row.untracked})

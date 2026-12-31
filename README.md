@@ -199,7 +199,7 @@ Plain `ws-status` and `--branches` do not require `codefacts`. The three detaile
 
 Rows with the most source edits come first. `Prod+`, `Prod~` and `Prod-` count production lines added, changed and removed. `Test` counts test lines touched. A rewritten line counts once.
 
-In `--summary`, `Other` combines edits to multiline string continuations, docstrings, doc comments and ordinary comments. `--dirs` and `--stat` show the breakdown as `Strings`, `Docs` and `Comments`. `Files` counts all changed files, including the untracked files counted in `??`.
+In `--summary`, `Other` combines edits to signatures, multiline string continuations, documentation and comments. `--dirs` and `--stat` show `Signatures`, `Strings`, `Docs` and `Comments` separately. Parameter lines count toward `Signatures`, not `Prod` or `Test`. A line that also contains executable code counts as code. `Files` includes untracked files, also counted in `??`.
 
 The detailed views compare the working tree with `HEAD` and include untracked files. If you stage an edit and then undo it in the working tree, plain `ws-status` shows the staged and unstaged changes. The detailed views omit the file because its contents match `HEAD`.
 
